@@ -30,46 +30,59 @@ internal class CenterQrReader {
         return try {
             val y = frame.planes.first()
             if (y.pixelStride != 1) return null
-            val buffer = y.buffer.duplicate()
             val side = minOf(frame.width, frame.height) * 3 / 4
-            val start = (frame.height - side) / 2 * y.rowStride + (frame.width - side) / 2
             if (bytes.size != side * side) bytes = ByteArray(side * side)
-            for (row in 0 until side) {
-                buffer.position(start + row * y.rowStride)
-                buffer.get(bytes, row * side, side)
-            }
-            // Sample the inner half of the crop to avoid metering the background.
-            histogram.fill(0)
-            var samples = 0
-            for (row in side / 4 until side * 3 / 4 step 4) {
-                for (col in side / 4 until side * 3 / 4 step 4) {
-                    histogram[bytes[row * side + col].toInt() and 255]++
-                    samples++
+            val decoded = if (NativeSlipEngine.isLoaded) {
+                val stats = IntArray(3)
+                if (!NativeSlipEngine.prepareCenterLuma(frame, false, bytes, stats)) return null
+                light = stats[0]
+                val low = stats[1]
+                val high = stats[2]
+                decode(side) ?: if (high - low in 8..115 &&
+                    NativeSlipEngine.prepareCenterLuma(frame, true, bytes, stats)
+                ) {
+                    decode(side)
+                } else null
+            } else {
+                val buffer = y.buffer.duplicate()
+                val start = (frame.height - side) / 2 * y.rowStride + (frame.width - side) / 2
+                for (row in 0 until side) {
+                    buffer.position(start + row * y.rowStride)
+                    buffer.get(bytes, row * side, side)
                 }
-            }
-            fun percentile(percent: Int): Int {
-                var n = 0
-                for (i in histogram.indices) {
-                    n += histogram[i]
-                    if (n * 100 >= samples * percent) return i
+                // Sample the inner half of the crop to avoid metering the background.
+                histogram.fill(0)
+                var samples = 0
+                for (row in side / 4 until side * 3 / 4 step 4) {
+                    for (col in side / 4 until side * 3 / 4 step 4) {
+                        histogram[bytes[row * side + col].toInt() and 255]++
+                        samples++
+                    }
                 }
-                return 255
+                fun percentile(percent: Int): Int {
+                    var n = 0
+                    for (i in histogram.indices) {
+                        n += histogram[i]
+                        if (n * 100 >= samples * percent) return i
+                    }
+                    return 255
+                }
+                val low = percentile(3)
+                val high = percentile(97)
+                light = when {
+                    high < 95 -> 1
+                    low > 165 && high >= 230 -> -1
+                    else -> 0
+                }
+                decode(side) ?: if (high - low in 8..100) {
+                    // Limited gain avoids turning noise in almost flat frames into edges.
+                    val gain = minOf(12f, 220f / (high - low))
+                    val mid = (high + low) / 2f
+                    for (i in lut.indices) lut[i] = (128 + (i - mid) * gain).toInt().coerceIn(0, 255).toByte()
+                    for (i in bytes.indices) bytes[i] = lut[bytes[i].toInt() and 255]
+                    decode(side)
+                } else null
             }
-            val low = percentile(3)
-            val high = percentile(97)
-            light = when {
-                high < 95 -> 1
-                low > 165 && high >= 230 -> -1
-                else -> 0
-            }
-            val decoded = decode(side) ?: if (high - low in 8..100) {
-                // Limited gain avoids turning noise in almost flat frames into edges.
-                val gain = minOf(12f, 220f / (high - low))
-                val mid = (high + low) / 2f
-                for (i in lut.indices) lut[i] = (128 + (i - mid) * gain).toInt().coerceIn(0, 255).toByte()
-                for (i in bytes.indices) bytes[i] = lut[bytes[i].toInt() and 255]
-                decode(side)
-            } else null
             // ZXing returns bottom-left, top-left and top-right finder centres.
             // The 33-module Mini QR has 26 modules between finder centres.
             val pts = resultPoints

@@ -9,5 +9,9 @@ android/local.properties
 android/.gradle/
 android/build/
 android/app/build/
+android/rust/target/
+android/keystore.properties
+*.jks
+*.keystore
 *.apk
 

@@ -1,8 +1,24 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+    if (keystorePropsFile.exists()) {
+        keystorePropsFile.inputStream().use { load(it) }
+    }
+}
+val ksPath = System.getenv("PAYLENS_KEYSTORE_PATH") ?: keystoreProps.getProperty("storeFile")
+val ksPassword = System.getenv("PAYLENS_KEYSTORE_PASSWORD") ?: keystoreProps.getProperty("storePassword")
+val ksAlias = System.getenv("PAYLENS_KEY_ALIAS") ?: keystoreProps.getProperty("keyAlias")
+val ksKeyPassword = System.getenv("PAYLENS_KEY_PASSWORD") ?: keystoreProps.getProperty("keyPassword")
+val hasReleaseSigning = !ksPath.isNullOrBlank() && !ksPassword.isNullOrBlank() &&
+    !ksAlias.isNullOrBlank() && !ksKeyPassword.isNullOrBlank() &&
+    rootProject.file(ksPath).exists()
 
 android {
     namespace = "com.paylens.app"
@@ -12,15 +28,31 @@ android {
         applicationId = "com.paylens.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.1.7"
+        versionCode = 12
+        versionName = "1.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = rootProject.file(ksPath!!)
+                storePassword = ksPassword
+                keyAlias = ksAlias
+                keyPassword = ksKeyPassword
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

@@ -137,6 +137,7 @@ private fun formatDateTime(millis: Long): String {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        NativeSlipEngine.warmUpMlKit()
         val store = PaymentStore(applicationContext)
         setContent {
             MaterialTheme(colorScheme = PayLensColors) {
