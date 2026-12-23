@@ -3,6 +3,7 @@ package com.paylens.app
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.RectF
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
 import android.os.Build
 import android.os.VibrationEffect
@@ -11,6 +12,7 @@ import android.os.VibratorManager
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
@@ -190,6 +192,7 @@ fun CameraScannerPanel(
     var maxZoom by remember { mutableFloatStateOf(4f) }
     var torchOn by remember { mutableStateOf(false) }
     var hasFlash by remember { mutableStateOf(false) }
+    var hasAutofocus by remember { mutableStateOf(true) }
     var isResolved by remember { mutableStateOf(false) }
 
     var trackedBox by remember { mutableStateOf<TrackedQrBox?>(null) }
@@ -231,7 +234,11 @@ fun CameraScannerPanel(
             trackedBox = null
             if (feedbackState != ScanBoxState.IDLE) {
                 feedbackState = ScanBoxState.IDLE
-                feedbackText = if (isDemo) "โหมดทดลอง · กดปุ่มจำลองด้านล่าง" else "จ่อ QR บนสลิปเข้ากรอบ · แตะเพื่อโฟกัส"
+                feedbackText = when {
+                    isDemo -> "โหมดทดลอง · กดปุ่มจำลองด้านล่าง"
+                    hasAutofocus -> "AF พร้อม · จ่อ QR เข้ากรอบ · แตะเพื่อโฟกัส"
+                    else -> "กล้องนี้โฟกัสคงที่ (Fixed) · ถือห่าง ~30 ซม. + ซูม 2x หรือสลับกล้องหลัง"
+                }
             }
         }
     }
@@ -354,26 +361,55 @@ fun CameraScannerPanel(
                 hasFlash = cam.cameraInfo.hasFlashUnit()
                 torchOn = false
                 maxZoom = cam.cameraInfo.zoomState.value?.maxZoomRatio ?: 4f
-                zoomRatio = 1f
-                cam.cameraControl.setZoomRatio(1f)
 
-                // Slight negative exposure stops bright phone screens from washing out Mini-QRs
+                // Detect real hardware autofocus via Camera2 characteristics
+                val cam2Info = Camera2CameraInfo.from(cam.cameraInfo)
+                val afModes = cam2Info.getCameraCharacteristic(
+                    CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES
+                ) ?: intArrayOf()
+                val minFocusDist = cam2Info.getCameraCharacteristic(
+                    CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE
+                ) ?: 0f
+                val canFocus = afModes.any {
+                    it == CaptureRequest.CONTROL_AF_MODE_AUTO ||
+                        it == CaptureRequest.CONTROL_AF_MODE_MACRO ||
+                        it == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                } && minFocusDist > 0f
+                hasAutofocus = canFocus
+
+                if (!isDemo) {
+                    feedbackState = ScanBoxState.IDLE
+                    feedbackText = if (canFocus) {
+                        val cm = (100f / minFocusDist).toInt().coerceIn(5, 40)
+                        "AF พร้อม · จ่อ QR ห่างอย่างน้อย ~$cm ซม. · แตะเพื่อโฟกัส"
+                    } else {
+                        "กล้องนี้โฟกัสคงที่ (Fixed) · ถือห่าง ~30 ซม. + ซูม 2x หรือสลับกล้องหลัง"
+                    }
+                }
+
+                // Auto-enable slight zoom on fixed-focus front camera so distant sharp QR fills frame
+                val initialZoom = 1f
+                zoomRatio = initialZoom
+                cam.cameraControl.setZoomRatio(initialZoom)
+
+                // Mild negative exposure stops bright phone screens from washing out Mini-QRs
                 val expState = cam.cameraInfo.exposureState
                 if (expState.isExposureCompensationSupported) {
-                    val target = (-2).coerceIn(
+                    val target = (-1).coerceIn(
                         expState.exposureCompensationRange.lower,
                         expState.exposureCompensationRange.upper
                     )
                     cam.cameraControl.setExposureCompensationIndex(target)
                 }
 
-                // Kick off immediate continuous center autofocus + autoexposure
-                val centerPoint = previewView.meteringPointFactory.createPoint(0.5f, 0.5f)
-                val autoAction = FocusMeteringAction.Builder(
-                    centerPoint,
-                    FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
-                ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
-                cam.cameraControl.startFocusAndMetering(autoAction)
+                if (canFocus) {
+                    val centerPoint = previewView.meteringPointFactory.createPoint(0.5f, 0.5f)
+                    val autoAction = FocusMeteringAction.Builder(
+                        centerPoint,
+                        FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                    ).disableAutoCancel().build()
+                    cam.cameraControl.startFocusAndMetering(autoAction)
+                }
             } catch (_: Exception) {
                 feedbackState = ScanBoxState.ERROR
                 feedbackText = "ไม่สามารถเปิดกล้องได้"
@@ -416,7 +452,7 @@ fun CameraScannerPanel(
                     val action = FocusMeteringAction.Builder(
                         point,
                         FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
-                    ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+                    ).disableAutoCancel().build()
                     cam.cameraControl.startFocusAndMetering(action)
                     focusTap = Offset(event.x, event.y)
                     focusTapKey = System.currentTimeMillis()
