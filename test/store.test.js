@@ -11,7 +11,7 @@ function memoryStorage() {
   };
 }
 
-test('demo lifecycle and real-payment guard', async () => {
+test('demo lifecycle completes directly on simulate', async () => {
   const store = createStore(memoryStorage());
   assert.throws(() => store.createPayment(100, false));
 
@@ -19,14 +19,14 @@ test('demo lifecycle and real-payment guard', async () => {
   assert.equal(p.status, 'pending');
   assert.equal(p.demo, true);
 
-  assert.equal(store.simulatePayment(p.id).status, 'review');
-  assert.throws(() => store.confirmPayment(p.id, false));
-  assert.equal(store.confirmPayment(p.id, true).status, 'paid');
+  const paid = store.simulatePayment(p.id);
+  assert.equal(paid.status, 'paid');
+  assert.ok(paid.paid);
   assert.throws(() => store.simulatePayment(p.id));
   assert.equal(store.listPayments()[0].status, 'paid');
 });
 
-test('real payment slip scan dedup, rescan, and cancel', async () => {
+test('real payment slip scan completes immediately and rejects duplicates', async () => {
   const store = createStore(memoryStorage());
   assert.throws(() => store.saveConfig({ proxy: '123' }));
   assert.deepEqual(store.saveConfig({ proxy: '+66 81 234 5678' }), { proxy: '0812345678' });
@@ -34,14 +34,12 @@ test('real payment slip scan dedup, rescan, and cancel', async () => {
   const first = store.createPayment(100, false);
   await assert.rejects(() => store.scanSlip(first.id, '000201PAYMENT'));
   await assert.rejects(() => store.scanSlip(first.id, 'PAYLENS-DEMO:12345'));
-  assert.equal((await store.scanSlip(first.id, 'BANKSLIP123456789')).status, 'review');
-  assert.equal(store.confirmPayment(first.id, true).status, 'paid');
+  const paid = await store.scanSlip(first.id, 'BANKSLIP123456789');
+  assert.equal(paid.status, 'paid');
+  assert.ok(paid.paid);
 
   const second = store.createPayment(200, false);
   await assert.rejects(() => store.scanSlip(second.id, 'BANKSLIP123456789'));
-  assert.equal((await store.scanSlip(second.id, 'BANKSLIP987654321')).status, 'review');
-  assert.equal(store.rescanPayment(second.id).status, 'pending');
-  assert.throws(() => store.rescanPayment(second.id));
   assert.deepEqual(store.cancelPayment(second.id), { ok: true });
   assert.throws(() => store.cancelPayment(second.id));
 });

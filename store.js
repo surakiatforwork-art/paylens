@@ -95,7 +95,8 @@ export function createStore(storage) {
     const p = list[findIndex(list, id)];
     if (p.status !== 'pending') throw Error('รายการนี้ปิดแล้ว');
     if (!p.demo) throw Error('ใช้ได้เฉพาะรายการทดลอง');
-    p.status = 'review';
+    p.status = 'paid';
+    p.paid = Date.now();
     saveAll(list);
     return publicPayment(p);
   }
@@ -118,8 +119,9 @@ export function createStore(storage) {
     if (list.some(item => item.id !== id && item.ref === ref)) {
       throw Error('QR นี้ถูกใช้กับรายการอื่นแล้ว');
     }
-    p.status = 'review';
+    p.status = 'paid';
     p.ref = ref;
+    p.paid = Date.now();
     saveAll(list);
     return publicPayment(p);
   }

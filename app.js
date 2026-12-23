@@ -164,10 +164,73 @@ $('settingsForm').addEventListener('submit', e => {
   }
 });
 
+let audioCtx = null;
+
+function unlockAudio() {
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextClass) return null;
+  if (!audioCtx) audioCtx = new AudioContextClass();
+  if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  return audioCtx;
+}
+
+function playCoinSound() {
+  return new Promise(resolve => {
+    const ctx = unlockAudio();
+    if (!ctx) return resolve();
+    try {
+      const now = ctx.currentTime;
+      const playTone = (freq, start, duration, peak = 0.22) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, start);
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.exponentialRampToValueAtTime(peak, start + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + duration + 0.02);
+      };
+      // Classic bright two-note coin chime (B5 -> E6)
+      playTone(987.77, now, 0.14, 0.22);
+      playTone(1318.51, now + 0.085, 0.42, 0.24);
+      setTimeout(resolve, 480);
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function amountToThaiSpeech(satang, demoMode) {
+  const baht = Math.floor(satang / 100);
+  const rem = satang % 100;
+  const prefix = demoMode ? 'ทดลอง ' : '';
+  if (rem === 0) return `${prefix}ชำระเงิน ${baht} บาท`;
+  return `${prefix}ชำระเงิน ${baht} บาท ${rem} สตางค์`;
+}
+
+async function announcePayment(p) {
+  await playCoinSound();
+  if (!('speechSynthesis' in window)) return;
+  try {
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(amountToThaiSpeech(p.amount, p.demo));
+    u.lang = 'th-TH';
+    const thVoice = speechSynthesis.getVoices().find(v => v.lang?.toLowerCase().startsWith('th'));
+    if (thVoice) u.voice = thVoice;
+    speechSynthesis.speak(u);
+  } catch {
+    // Ignore speech synthesis errors on unsupported devices
+  }
+}
+
 async function createPayment() {
   if (busy) return;
   if (amount() < 1) return toast('กรุณาระบุยอดเงิน');
   if (!demo && !config) return toast('กรุณาตั้งค่าบัญชีก่อน');
+  unlockAudio();
   busy = true;
   $('create').disabled = true;
   try {
@@ -186,7 +249,6 @@ async function createPayment() {
     $('demoBanner').hidden = !p.demo;
     $('simulate').hidden = !p.demo;
     $('scanPanel').hidden = false;
-    $('reviewPanel').hidden = true;
     $('successPanel').hidden = true;
     $('paymentModal').hidden = false;
     $('scanStatus').textContent = p.demo ? 'รายการทดลอง ใช้ปุ่มจำลองเพื่อดูผล' : 'หัน QR บนสลิปให้กล้อง';
@@ -267,7 +329,7 @@ async function verify(payload) {
   $('scanStatus').textContent = 'กำลังบันทึก QR…';
   try {
     const p = await store.scanSlip(current.id, payload);
-    review(p);
+    success(p);
   } catch (e) {
     $('scanStatus').textContent = e.message;
     toast(e.message);
@@ -276,50 +338,12 @@ async function verify(payload) {
   }
 }
 
-function review(p) {
-  generation++;
-  stopCamera();
-  current = p;
-  $('scanPanel').hidden = true;
-  $('reviewPanel').hidden = false;
-  $('reviewAmount').textContent = fmt(p.amount) + ' บาท';
-}
-
 $('simulate').addEventListener('click', () => {
   if (!current || busy) return;
+  unlockAudio();
   busy = true;
   try {
-    review(store.simulatePayment(current.id));
-  } catch (e) {
-    toast(e.message);
-  } finally {
-    busy = false;
-  }
-});
-
-$('confirmReceived').addEventListener('click', () => {
-  if (!current || busy) return;
-  busy = true;
-  try {
-    success(store.confirmPayment(current.id, true));
-  } catch (e) {
-    toast(e.message);
-  } finally {
-    busy = false;
-  }
-});
-
-$('rescan').addEventListener('click', () => {
-  if (!current || busy) return;
-  busy = true;
-  try {
-    current = store.rescanPayment(current.id);
-    generation++;
-    lastPayload = '';
-    $('reviewPanel').hidden = true;
-    $('scanPanel').hidden = false;
-    $('scanStatus').textContent = 'หัน QR บนสลิปให้กล้อง';
-    startCamera();
+    success(store.simulatePayment(current.id));
   } catch (e) {
     toast(e.message);
   } finally {
@@ -332,16 +356,10 @@ function success(p) {
   stopCamera();
   current = p;
   $('scanPanel').hidden = true;
-  $('reviewPanel').hidden = true;
   $('successPanel').hidden = false;
   $('successTitle').textContent = p.demo ? 'จำลองการชำระสำเร็จ' : 'ยืนยันการชำระเงินแล้ว';
   $('successAmount').textContent = fmt(p.amount) + ' บาท';
-  if ('speechSynthesis' in window) {
-    speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance((p.demo ? 'ทดลอง ' : '') + 'ชำระเงิน ' + (p.amount / 100) + ' บาท');
-    u.lang = 'th-TH';
-    speechSynthesis.speak(u);
-  }
+  announcePayment(p);
   digits = '';
   showAmount();
   loadHistory();
