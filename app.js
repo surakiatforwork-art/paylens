@@ -413,7 +413,7 @@ function defaultSearchHint() {
   if (current?.demo) return 'โหมดทดลอง · กดปุ่มจำลองด้านล่าง';
   return hasAutofocus
     ? 'จ่อ QR เล็กบนสลิปเข้ากรอบ · แตะจอเพื่อโฟกัส'
-    : 'จ่อ QR เล็กห่าง ~20 ซม. · กดซูม 2x–3x หรือสลับกล้องหลัง';
+    : 'ถอยสลิปจนภาพชัด · ซูม 2x หรือสลับกล้องหลัง';
 }
 
 function setScanFeedback(type, message, autoResetMs = 0) {
@@ -453,51 +453,71 @@ async function getBarcodeDetector() {
   return barcodeDetector;
 }
 
+let softwareZoom = 1;
+let focusTimer;
+
 async function applyZoom(level) {
+  const track = activeTrack;
   const btn = $('zoomCamera');
   if (btn) btn.textContent = `ซูม ${level}x`;
-  if (activeTrack && hasHardwareZoom) {
+  if (track && hasHardwareZoom) {
+    const { zoom } = track.getCapabilities();
+    const target = Math.min(zoom.max, Math.max(zoom.min, level));
     try {
-      const caps = activeTrack.getCapabilities();
-      const clamped = Math.min(caps.zoom.max, Math.max(caps.zoom.min, level));
-      await activeTrack.applyConstraints({ advanced: [{ zoom: clamped }] });
-      $('video').style.setProperty('--zoom', '1');
-      return;
+      await track.applyConstraints({ advanced: [{ zoom: target }] });
     } catch {
-      // Fallback to software zoom
+      // Read back the previous zoom if the camera rejected this step.
     }
   }
-  $('video').style.setProperty('--zoom', String(level));
+  if (track !== activeTrack) return;
+  const actual = track?.getSettings?.().zoom || 1;
+  softwareZoom = Math.max(1, level / actual);
+  $('video').style.setProperty('--zoom', String(softwareZoom));
+  if (hasAutofocus) await applyFastFocus(track);
+}
+
+function sensorPoint(video, rect, x, y, mirrored, zoom) {
+  const w = video.videoWidth, h = video.videoHeight;
+  if (!w || !h) return null;
+  // The preview uses centered object-fit: cover followed by CSS scale.
+  const scale = Math.max(rect.width / w, rect.height / h) * zoom;
+  const clamp = n => Math.min(1, Math.max(0, n));
+  return {
+    x: clamp(0.5 + (mirrored ? -1 : 1) * (x - rect.width / 2) / (w * scale)),
+    y: clamp(0.5 + (y - rect.height / 2) / (h * scale))
+  };
 }
 
 async function applyFastFocus(track, point = null) {
-  if (!track || typeof track.getCapabilities !== 'function') return false;
-  try {
-    const caps = track.getCapabilities();
-    const advanced = {};
-    if (Array.isArray(caps.focusMode)) {
-      if (point && caps.focusMode.includes('single-shot')) {
-        advanced.focusMode = 'single-shot';
-      } else if (caps.focusMode.includes('continuous')) {
-        advanced.focusMode = 'continuous';
-      } else if (caps.focusMode.includes('auto')) {
-        advanced.focusMode = 'auto';
+  if (!track || track !== activeTrack) return false;
+  clearTimeout(focusTimer);
+  const caps = track.getCapabilities();
+  const modes = caps.focusMode || [];
+  const order = point ? ['single-shot', 'continuous', 'auto'] : ['continuous', 'auto', 'single-shot'];
+  const focusMode = order.find(mode => modes.includes(mode));
+  if (!focusMode) return false;
+  const zoom = track.getSettings?.().zoom;
+  const base = hasHardwareZoom && zoom ? { zoom } : {};
+  const canTarget = caps.pointsOfInterest || navigator.mediaDevices?.getSupportedConstraints?.().pointsOfInterest;
+  const options = [];
+  if (canTarget) options.push({ focusMode, pointsOfInterest: [point || { x: 0.5, y: 0.5 }] });
+  options.push({ focusMode });
+  if (focusMode === 'single-shot' && modes.includes('continuous')) options.push({ focusMode: 'continuous' });
+  for (const option of options) {
+    if (track !== activeTrack) return false;
+    try {
+      await track.applyConstraints({ advanced: [{ ...base, ...option }] });
+      const applied = track.getSettings?.().focusMode;
+      if (applied && applied !== option.focusMode) continue;
+      if (option.focusMode === 'single-shot' && modes.includes('continuous')) {
+        focusTimer = setTimeout(() => applyFastFocus(track), 1500);
       }
+      return true;
+    } catch {
+      // Retry without optional point metering on cameras that reject it.
     }
-    if (point && caps.pointsOfInterest) {
-      advanced.pointsOfInterest = [point];
-    }
-    if (!Object.keys(advanced).length) return false;
-    await track.applyConstraints({ advanced: [advanced] });
-    if (point && Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
-      setTimeout(() => {
-        track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
-      }, 650);
-    }
-    return true;
-  } catch {
-    return false;
   }
+  return false;
 }
 
 function showFocusRing(x, y) {
@@ -512,6 +532,8 @@ function showFocusRing(x, y) {
 }
 
 function stopCamera() {
+  clearTimeout(focusTimer);
+  softwareZoom = 1;
   cancelAnimationFrame(raf);
   clearTimeout(feedbackTimer);
   if (stream) stream.getTracks().forEach(t => t.stop());
@@ -530,7 +552,7 @@ function stopCamera() {
 function drawCropToCanvas(v, fullFrame) {
   const vw = v.videoWidth;
   const vh = v.videoHeight;
-  const swZoom = hasHardwareZoom ? 1 : ZOOM_STEPS[zoomIndex];
+  const swZoom = softwareZoom;
   let sx = 0, sy = 0, sw = vw, sh = vh;
   if (!fullFrame || swZoom > 1) {
     const cropFactor = fullFrame ? (1 / swZoom) : (0.68 / swZoom);
@@ -611,11 +633,14 @@ async function startCamera() {
       caps.focusMode.some(m => m === 'continuous' || m === 'single-shot' || m === 'auto');
     hasHardwareZoom = Boolean(caps.zoom && caps.zoom.max > caps.zoom.min);
 
-    if (hasAutofocus) await applyFastFocus(activeTrack);
+    const video = $('video');
+    video.classList.toggle('mirror', (activeTrack?.getSettings?.().facingMode || facingMode) === 'user');
+    video.srcObject = s;
+    await video.play();
+    if (gen !== generation || stream !== s) return;
     await applyZoom(ZOOM_STEPS[zoomIndex]);
-
-    $('video').srcObject = s;
-    await $('video').play();
+    if (gen !== generation || stream !== s) return;
+    $('cameraPlaceholder').hidden = true;
     $('cameraPlaceholder').hidden = true;
     setScanFeedback('idle', defaultSearchHint());
 
@@ -624,7 +649,7 @@ async function startCamera() {
     const updateBadge = () => {
       const badge = $('cameraBadge');
       if (badge) {
-        const focusLabel = hasAutofocus ? 'AF' : 'Fixed';
+        const focusLabel = hasAutofocus ? 'AF' : 'Auto N/A';
         const engineLabel = hasWasm ? 'WASM C++' : detector ? 'Fast Auto' : 'Fast ROI';
         badge.textContent = `${focusLabel} · ${engineLabel}`;
         badge.hidden = false;
@@ -638,11 +663,7 @@ async function startCamera() {
       updateBadge();
     });
 
-    $('scanStatus').textContent = current?.demo
-      ? 'รายการทดลอง กดปุ่มจำลองเพื่อทดสอบเสียง'
-      : hasAutofocus
-        ? 'จ่อเฉพาะ QR เล็กบนสลิปเข้ากรอบ · แตะจอเพื่อโฟกัส'
-        : 'กล้องนี้โฟกัสคงที่ · กดซูม 2x–3x หรือสลับกล้องหลังเพื่อโฟกัส QR เล็ก';
+    $('scanStatus').textContent = defaultSearchHint();
 
     let tick = 0;
     let lastScan = 0;
@@ -718,20 +739,18 @@ async function startCamera() {
 
 $('viewfinder').addEventListener('click', async e => {
   const rect = e.currentTarget.getBoundingClientRect();
-  const relX = (e.clientX - rect.left) / rect.width;
-  const relY = (e.clientY - rect.top) / rect.height;
-  showFocusRing(e.clientX - rect.left, e.clientY - rect.top);
-  if (!hasAutofocus) {
-    setScanFeedback('idle', 'กล้องนี้โฟกัสคงที่ · ลองถือห่าง ~25 ซม. หรือกดซูม/สลับกล้องหลัง', 2500);
-    return;
-  }
-  const mappedX = facingMode === 'user' ? 1 - relX : relX;
-  const ok = await applyFastFocus(activeTrack, {
-    x: Math.min(1, Math.max(0, mappedX)),
-    y: Math.min(1, Math.max(0, relY))
-  });
+  const x = e.clientX - rect.left, y = e.clientY - rect.top;
+  const video = $('video');
+  const point = sensorPoint(video, rect, x, y, video.classList.contains('mirror'), softwareZoom);
+  const track = activeTrack;
+  if (!track || !point) return;
+  const ok = hasAutofocus && await applyFastFocus(track, point);
+  if (track !== activeTrack) return;
   if (ok) {
-    setScanFeedback('idle', 'กำลังปรับโฟกัส…', 1200);
+    showFocusRing(x, y);
+    setScanFeedback('idle', 'ส่งคำสั่งโฟกัสแล้ว · ถ้ายังเบลอให้ถอยสลิปออก', 1800);
+  } else {
+    setScanFeedback('idle', 'ปรับโฟกัสไม่ได้ · ถอยสลิปออกแล้วซูม 2x หรือสลับกล้องหลัง', 3000);
   }
 });
 
