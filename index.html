@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#f4f7f6"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'"><title>PayLens · รับชำระเงิน</title><link rel="stylesheet" href="./style.css"></head>
+<html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#f4f7f6"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://api.github.com"><title>PayLens · รับชำระเงิน</title><link rel="stylesheet" href="./style.css"></head>
 <body>
 <div class="shell">
   <aside class="sidebar">
@@ -50,6 +50,18 @@
               </div>
             </div>
             <div class="notice"><span data-icon="shield"></span><div><b>ตรวจสอบก่อนยืนยัน</b><p id="noticeText">กำลังใช้งานโหมดทดลอง ยังไม่มีการรับเงินจริง</p></div></div>
+            <div class="apkcard">
+              <div class="apkinfo">
+                <span class="apkicon" data-icon="download"></span>
+                <div>
+                  <b>แอป PayLens สำหรับ Android</b>
+                  <p id="apkMeta">กล้อง Native + ML Kit โฟกัสไวและแม่นกว่าเว็บ</p>
+                </div>
+              </div>
+              <a id="downloadApkBtn" class="primary apkbtn" href="https://github.com/surakiatforwork-art/paylens/releases/latest" target="_blank" rel="noopener noreferrer">
+                <span data-icon="download"></span> <span id="downloadApkLabel">ดาวน์โหลด APK ล่าสุด</span>
+              </a>
+            </div>
           </div>
         </div>
         <div class="recenthead"><div><div class="eyebrow">ACTIVITY</div><h2>รายการล่าสุด</h2></div><button class="linkbtn" data-page="history">ดูทั้งหมด <span data-icon="arrow"></span></button></div>
@@ -66,6 +78,13 @@
           <div class="formhint" id="voiceStatus">กำลังตรวจสอบเสียงภาษาไทย…</div>
           <button class="secondary" type="button" id="testVoice">ทดสอบเสียงเหรียญและเสียงพูด</button>
         </form>
+        <div class="card settingsform apksettings">
+          <h2>แอป PayLens (Android APK)</h2>
+          <p class="formhint" id="apkSettingsMeta">เวอร์ชันล่าสุดจะดึงจาก GitHub Releases อัตโนมัติ (ต้องติดตั้งบน Android)</p>
+          <a id="downloadApkSettingsBtn" class="primary apkbtn" href="https://github.com/surakiatforwork-art/paylens/releases/latest" target="_blank" rel="noopener noreferrer">
+            <span data-icon="download"></span> <span id="downloadApkSettingsLabel">ดาวน์โหลด APK เวอร์ชันล่าสุด</span>
+          </a>
+        </div>
       </section>
     </div>
   </main>

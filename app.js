@@ -14,7 +14,8 @@ const paths = {
   calculator: '<rect x="5" y="2" width="14" height="20" rx="3"/><path d="M8 6h8M8 11h2m4 0h2m-8 4h2m4 0h2m-8 4h2m4 0h2"/>',
   arrow: '<path d="M4 12h15m-6-6 6 6-6 6"/>',
   camera: '<path d="M4 7h4l2-3h4l2 3h4a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2z"/><circle cx="12" cy="14" r="4"/>',
-  check: '<path d="m4 12 5 5L20 6"/>'
+  check: '<path d="m4 12 5 5L20 6"/>',
+  download: '<path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>'
 };
 
 function icon(name) {
@@ -835,8 +836,45 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && !$('paymentModal').hidden) closePayment();
 });
 
+async function loadLatestApkRelease() {
+  const fallbackUrl = 'https://github.com/surakiatforwork-art/paylens/releases/latest';
+  try {
+    const res = await fetch('https://api.github.com/repos/surakiatforwork-art/paylens/releases/latest', {
+      headers: { Accept: 'application/vnd.github+json' }
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    const tag = data?.tag_name || '';
+    const apk = Array.isArray(data?.assets)
+      ? data.assets.find(a => typeof a?.name === 'string' && a.name.toLowerCase().endsWith('.apk'))
+      : null;
+    const targetUrl = apk?.browser_download_url || data?.html_url || fallbackUrl;
+    const sizeMb = apk?.size ? ` · ${(apk.size / (1024 * 1024)).toFixed(1)} MB` : '';
+    const label = tag ? `ดาวน์โหลด APK ${tag}` : 'ดาวน์โหลด APK ล่าสุด';
+    const meta = tag
+      ? `เวอร์ชันล่าสุด ${tag}${sizeMb} · กล้อง Native + ML Kit`
+      : 'กล้อง Native + ML Kit โฟกัสไวและแม่นกว่าเว็บ';
+
+    for (const id of ['downloadApkBtn', 'downloadApkSettingsBtn']) {
+      const btn = $(id);
+      if (btn) btn.href = targetUrl;
+    }
+    for (const id of ['downloadApkLabel', 'downloadApkSettingsLabel']) {
+      const el = $(id);
+      if (el) el.textContent = label;
+    }
+    for (const id of ['apkMeta', 'apkSettingsMeta']) {
+      const el = $(id);
+      if (el) el.textContent = meta;
+    }
+  } catch {
+    // Keep fallback GitHub Releases link silently
+  }
+}
+
 showAmount();
 fillSettings();
 loadHistory();
 updateVoiceStatus();
 initZXing();
+loadLatestApkRelease();
