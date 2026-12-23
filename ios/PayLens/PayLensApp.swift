@@ -5,7 +5,7 @@ import UIKit
 
 private let green=Color(red:0.09,green:0.43,blue:0.34)
 private let mint=Color(red:0.88,green:0.95,blue:0.91)
-private let background=Color(red:0.95,green:0.97,blue:0.96)
+private let payBackground=Color(red:0.95,green:0.97,blue:0.96)
 
 final class Ledger:ObservableObject {
     @Published var records:[Payment]=[]
@@ -50,7 +50,7 @@ struct RootView:View{
                     let wide=g.size.width>g.size.height
                     if wide{HStack(spacing:12){VStack{summary;submit}.frame(maxWidth:.infinity);keypad.frame(maxWidth:.infinity)}}else{VStack(spacing:8){summary;keypad;submit}}
                 }.padding(.horizontal,10).padding(.bottom,6)
-            }.background(background).tabItem{Label("รับชำระเงิน",systemImage:"qrcode.viewfinder")}.tag(0)
+            }.background(payBackground).tabItem{Label("รับชำระเงิน",systemImage:"qrcode.viewfinder")}.tag(0)
             NavigationView{
                 List{
                     if ledger.records.isEmpty{Text("ยังไม่มีรายการรับชำระ").foregroundStyle(.secondary)}
@@ -176,7 +176,7 @@ struct PaymentSheet:View{
                     qrPanel.frame(maxHeight:g.size.height*0.42)
                     scanPanel.frame(maxHeight:.infinity)
                 }
-            }.padding(12).background(background)
+            }.padding(12).background(payBackground)
             .onAppear{updateOrientation();if !payment.demo{camera.delivered={raw,cents in
                 guard !completed else{return}
                 if let problem=onReading(raw,cents){error=problem}else{completed=true;camera.stop()}
