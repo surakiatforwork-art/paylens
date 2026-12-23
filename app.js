@@ -366,13 +366,20 @@ let feedbackTimer;
 
 function initZXing() {
   if (zxingReady !== null) return zxingReady;
-  zxingReady = prepareZXingModule({
-    overrides: {
-      locateFile: path => new URL('./vendor/' + path, import.meta.url).href
-    }
-  })
-    .then(() => true)
-    .catch(() => false);
+  try {
+    zxingReady = Promise.resolve(
+      prepareZXingModule({
+        overrides: {
+          locateFile: path => new URL('./vendor/' + path, import.meta.url).href
+        },
+        fireImmediately: true
+      })
+    )
+      .then(mod => Boolean(mod))
+      .catch(() => false);
+  } catch {
+    zxingReady = Promise.resolve(false);
+  }
   return zxingReady;
 }
 
@@ -555,23 +562,41 @@ function decodeWithJsQR(v, fullFrame, attemptInvert) {
   })?.data || null;
 }
 
-async function startCamera() {
-  stopCamera();
-  const gen = generation;
-  $('video').classList.toggle('mirror', facingMode === 'user');
-  $('cameraPlaceholder').hidden = false;
-  $('cameraPlaceholder').textContent = 'กำลังเปิดกล้อง';
-  const [hasWasm, detector] = await Promise.all([initZXing(), getBarcodeDetector()]);
-  try {
-    if (!navigator.mediaDevices?.getUserMedia) throw Error('ต้องใช้ HTTPS หรือ localhost');
-    const s = await navigator.mediaDevices.getUserMedia({
+async function openCameraStream() {
+  const candidates = [
+    {
       video: {
         facingMode: { ideal: facingMode },
         width: { ideal: 1920 },
         height: { ideal: 1080 }
       },
       audio: false
-    });
+    },
+    { video: { facingMode: { ideal: facingMode } }, audio: false },
+    { video: true, audio: false }
+  ];
+  let lastErr;
+  for (const constraints of candidates) {
+    try {
+      return await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (err) {
+      lastErr = err;
+      if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') throw err;
+    }
+  }
+  throw lastErr || Error('เปิดกล้องไม่ได้');
+}
+
+async function startCamera() {
+  stopCamera();
+  const gen = generation;
+  $('video').classList.toggle('mirror', facingMode === 'user');
+  $('cameraPlaceholder').hidden = false;
+  $('cameraPlaceholder').textContent = 'กำลังเปิดกล้อง';
+  const enginesPromise = Promise.all([initZXing(), getBarcodeDetector()]);
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw Error('ต้องใช้ HTTPS หรือ localhost');
+    const s = await openCameraStream();
     if (gen !== generation || $('paymentModal').hidden) {
       s.getTracks().forEach(t => t.stop());
       return;
@@ -588,23 +613,35 @@ async function startCamera() {
     if (hasAutofocus) await applyFastFocus(activeTrack);
     await applyZoom(ZOOM_STEPS[zoomIndex]);
 
-    const badge = $('cameraBadge');
-    if (badge) {
-      const focusLabel = hasAutofocus ? 'AF' : 'Fixed';
-      const engineLabel = hasWasm ? 'WASM C++' : detector ? 'Fast Auto' : 'Fast ROI';
-      badge.textContent = `${focusLabel} · ${engineLabel}`;
-      badge.hidden = false;
-    }
+    $('video').srcObject = s;
+    await $('video').play();
+    $('cameraPlaceholder').hidden = true;
+    setScanFeedback('idle', defaultSearchHint());
+
+    let hasWasm = false;
+    let detector = null;
+    const updateBadge = () => {
+      const badge = $('cameraBadge');
+      if (badge) {
+        const focusLabel = hasAutofocus ? 'AF' : 'Fixed';
+        const engineLabel = hasWasm ? 'WASM C++' : detector ? 'Fast Auto' : 'Fast ROI';
+        badge.textContent = `${focusLabel} · ${engineLabel}`;
+        badge.hidden = false;
+      }
+    };
+    updateBadge();
+    enginesPromise.then(([w, d]) => {
+      if (gen !== generation) return;
+      hasWasm = w;
+      detector = d;
+      updateBadge();
+    });
+
     $('scanStatus').textContent = current?.demo
       ? 'รายการทดลอง กดปุ่มจำลองเพื่อทดสอบเสียง'
       : hasAutofocus
         ? 'จ่อเฉพาะ QR เล็กบนสลิปเข้ากรอบ · แตะจอเพื่อโฟกัส'
         : 'กล้องนี้โฟกัสคงที่ · กดซูม 2x–3x หรือสลับกล้องหลังเพื่อโฟกัส QR เล็ก';
-
-    $('video').srcObject = s;
-    await $('video').play();
-    $('cameraPlaceholder').hidden = true;
-    setScanFeedback('idle', defaultSearchHint());
 
     let tick = 0;
     let lastScan = 0;
@@ -620,7 +657,6 @@ async function startCamera() {
           try {
             let code = null;
             if (hasWasm) {
-              // Alternate 1:1 native-pixel center ROI and full frame for tiny corner Mini-QRs
               const fullFrame = tick % 2 === 1;
               code = await decodeWithZXing(v, fullFrame);
             } else if (detector) {
@@ -662,12 +698,20 @@ async function startCamera() {
       raf = requestAnimationFrame(loop);
     }
     raf = requestAnimationFrame(loop);
-  } catch {
+  } catch (err) {
     if (gen !== generation) return;
     stopCamera();
     $('cameraPlaceholder').hidden = false;
     $('cameraPlaceholder').textContent = 'เปิดกล้องไม่ได้';
-    $('scanStatus').textContent = 'กรุณาอนุญาตกล้องผ่าน HTTPS หรือ localhost';
+    const msg =
+      err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError'
+        ? 'ยังไม่ได้อนุญาตสิทธิ์กล้อง กรุณากดอนุญาตในเบราว์เซอร์'
+        : err?.name === 'NotReadableError'
+          ? 'กล้องถูกใช้งานโดยแอปหรือแท็บอื่นอยู่'
+          : err?.name === 'NotFoundError'
+            ? 'ไม่พบกล้องบนอุปกรณ์นี้'
+            : err?.message || 'กรุณาอนุญาตกล้องผ่าน HTTPS หรือ localhost';
+    $('scanStatus').textContent = msg;
   }
 }
 
