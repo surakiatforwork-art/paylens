@@ -93,7 +93,7 @@ internal object NativeSlipEngine {
     }
 
     /** Zero-copy upright ROI crop directly from rotated camera Y-plane into a small ARGB Bitmap. */
-    fun cropUprightRoiBitmap(frame: ImageProxy, roi: Rect): Bitmap? {
+    fun cropUprightRoiBitmap(frame: ImageProxy, roi: Rect, rotation: Int = frame.imageInfo.rotationDegrees): Bitmap? {
         if (!isLoaded) return null
         val y = frame.planes.firstOrNull() ?: return null
         if (y.pixelStride != 1 || !y.buffer.isDirect) return null
@@ -106,7 +106,7 @@ internal object NativeSlipEngine {
             frame.width,
             frame.height,
             y.rowStride,
-            frame.imageInfo.rotationDegrees,
+            rotation,
             roi.left,
             roi.top,
             roi.right,

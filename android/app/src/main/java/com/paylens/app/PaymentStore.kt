@@ -162,8 +162,9 @@ class PaymentStore(context: Context) {
         val idx = list.indexOfFirst { it.id == id }
         if (idx < 0) return
         val p = list[idx]
-        if (p.status == "pending") {
-            list[idx] = p.copy(status = "cancelled", ref = null)
+        if (p.status == "pending" || p.status == "paid") {
+            // Retain the slip reference to prevent reuse after a local cancellation.
+            list[idx] = p.copy(status = "cancelled")
             saveAll(list)
         }
     }

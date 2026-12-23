@@ -74,6 +74,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
@@ -135,6 +136,21 @@ private fun vibrate(context: Context, doublePulse: Boolean = false) {
  * Maps ML Kit barcode boundingBox (in rotated image space) into PreviewView pixel coordinates
  * matching FILL_CENTER scaling and mirroring for front camera.
  */
+private val scanExecutor = Executors.newSingleThreadExecutor()
+
+// Sparse luminance samples only. Read on the worker while the frame is still open.
+private fun sceneSamples(frame: androidx.camera.core.ImageProxy): IntArray? {
+    val plane = frame.planes.firstOrNull() ?: return null
+    val buffer = plane.buffer.duplicate()
+    return IntArray(81) { index ->
+        val x = frame.width * (index % 9 + 4) / 16
+        val y = frame.height * (index / 9 + 4) / 16
+        val offset = y * plane.rowStride + x * plane.pixelStride
+        if (offset >= buffer.limit()) return null
+        buffer.get(offset).toInt() and 255
+    }
+}
+
 private fun mapBoundingBoxToView(
     box: android.graphics.Rect,
     imageWidth: Int,
@@ -188,6 +204,8 @@ fun CameraScannerPanel(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val config = androidx.compose.ui.platform.LocalConfiguration.current
+    val wide = config.screenWidthDp > config.screenHeightDp
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
@@ -199,6 +217,7 @@ fun CameraScannerPanel(
     var hasAutofocus by remember { mutableStateOf(true) }
     var isResolved by remember { mutableStateOf(false) }
 
+    var amountBox by remember { mutableStateOf<RectF?>(null) }
     var trackedBox by remember { mutableStateOf<TrackedQrBox?>(null) }
     var lastBoxSeenAt by remember { mutableLongStateOf(0L) }
     val mismatched = remember { mutableMapOf<String, String>() }
@@ -224,8 +243,11 @@ fun CameraScannerPanel(
 
     var distanceHint by remember(useFrontCamera) { mutableStateOf<String?>(null) }
     var lightHint by remember(useFrontCamera) { mutableStateOf<String?>(null) }
-    val executor = remember { Executors.newSingleThreadExecutor() }
-    val workerExecutor = remember { Executors.newFixedThreadPool(2) }
+    // Process-wide executor stays alive for late ML Kit task continuations.
+    val pending = remember { java.util.concurrent.atomic.AtomicInteger() }
+    val disposed = remember { java.util.concurrent.atomic.AtomicBoolean() }
+    val released = remember { java.util.concurrent.atomic.AtomicBoolean() }
+
     val textReader = remember {
         com.google.mlkit.vision.text.TextRecognition.getClient(
             com.google.mlkit.vision.text.latin.TextRecognizerOptions.DEFAULT_OPTIONS
@@ -256,18 +278,11 @@ fun CameraScannerPanel(
         camera.cameraControl.setZoomRatio(next)
     }
 
-    // A modest first step helps fixed-focus front cameras find a distant slip.
-    LaunchedEffect(activeCamera, manualZoom, isResolved) {
-        if (activeCamera == null || manualZoom || isResolved || isDemo) return@LaunchedEffect
-        delay(850)
-        if (useFrontCamera && lastBoxSeenAt == 0L && zoomRatio == 1f) changeZoom(1.5f)
-    }
-
-    LaunchedEffect(lastBoxSeenAt, manualZoom, activeCamera, isResolved) {
-        if (lastBoxSeenAt == 0L || isResolved || manualZoom || isDemo) return@LaunchedEffect
-        delay(2500)
-        autoZoom = SlipZoom()
-        changeZoom(1f)
+    fun releaseWhenIdle() {
+        if (disposed.get() && pending.get() == 0 && released.compareAndSet(false, true)) {
+            textReader.close()
+            scanner.close()
+        }
     }
 
     // Clear stale bounding box after QR leaves frame
@@ -275,6 +290,7 @@ fun CameraScannerPanel(
         if (lastBoxSeenAt == 0L || isResolved) return@LaunchedEffect
         delay(550)
         if (!isResolved && System.currentTimeMillis() - lastBoxSeenAt >= 520) {
+            amountBox = null
             trackedBox = null
             distanceHint = null
             if (feedbackState != ScanBoxState.IDLE) {
@@ -282,7 +298,7 @@ fun CameraScannerPanel(
                 feedbackText = when {
                     isDemo -> "โหมดทดลอง · กดปุ่มจำลองด้านล่าง"
                     hasAutofocus -> "AF พร้อม · ให้เห็น QR และยอดเงินพร้อมกัน"
-                    else -> "ยื่นสลิปให้เห็น QR และยอดเงินพร้อมกัน"
+                    else -> "ถือสลิปนิ่ง ๆ ให้เห็นยอดและ QR กลางภาพ"
                 }
             }
         }
@@ -296,9 +312,28 @@ fun CameraScannerPanel(
     }
 
     // Bind CameraX whenever camera facing changes
-    LaunchedEffect(useFrontCamera) {
+    val displayManager = remember(context) {
+        context.getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
+    }
+    val hostView = androidx.compose.ui.platform.LocalView.current
+    var displayRotation by remember { mutableStateOf(hostView.display?.rotation ?: 0) }
+    DisposableEffect(hostView) {
+        val listener = object : android.hardware.display.DisplayManager.DisplayListener {
+            override fun onDisplayAdded(id: Int) {}
+            override fun onDisplayRemoved(id: Int) {}
+            override fun onDisplayChanged(id: Int) {
+                val display = hostView.display ?: return
+                if (display.displayId == id) displayRotation = display.rotation
+            }
+        }
+        displayManager.registerDisplayListener(listener, android.os.Handler(android.os.Looper.getMainLooper()))
+        displayRotation = hostView.display?.rotation ?: 0
+        onDispose { displayManager.unregisterDisplayListener(listener) }
+    }
+    LaunchedEffect(useFrontCamera, displayRotation) {
         val token = ++generation
         activeCamera = null
+        amountBox = null
         lastBoxSeenAt = 0L
         autoZoom = SlipZoom()
         trackedBox = null
@@ -322,13 +357,13 @@ fun CameraScannerPanel(
                     )
                     .build()
 
-                val previewBuilder = Preview.Builder().setResolutionSelector(resolution(1920, 1440))
+                val previewBuilder = Preview.Builder().setTargetRotation(displayRotation).setResolutionSelector(resolution(1920, 1440))
                 val preview = previewBuilder.build().also {
                     it.surfaceProvider = previewView.surfaceProvider
                 }
 
-                val analysisBuilder = ImageAnalysis.Builder()
-                    .setResolutionSelector(resolution(1280, 960))
+                val analysisBuilder = ImageAnalysis.Builder().setTargetRotation(displayRotation)
+                    .setResolutionSelector(resolution(1600, 1200))
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 val fallback = CenterQrReader()
                 var previousLight = 0
@@ -337,12 +372,31 @@ fun CameraScannerPanel(
                 var lastDirection = ""
                 var directionCount = 0
                 val votes = SlipFrames()
+                var lastReadQr: String? = null
+                var preferredTurn: Int? = null
+                var alternate = 0
+                var softFrames = 0
                 val timing = ScannerTiming()
                 val analysis = analysisBuilder.build().also { imageAnalysis ->
-                    imageAnalysis.setAnalyzer(executor) { imageProxy ->
+                    imageAnalysis.setAnalyzer(scanExecutor) { imageProxy ->
+                        pending.incrementAndGet()
+                        fun finish() {
+                            try { imageProxy.close() } finally {
+                                pending.decrementAndGet()
+                                releaseWhenIdle()
+                            }
+                        }
+                        if (disposed.get()) {
+                            finish()
+                            return@setAnalyzer
+                        }
+                        var target: android.graphics.Rect? = null
+                        var slipTurn = 0
+                        var scene: IntArray? = null
+                        var finderBox: android.graphics.Rect? = null
                         val mediaImage = imageProxy.image
                         if (mediaImage == null || isDemo || isResolved || token != generation) {
-                            imageProxy.close()
+                            finish()
                             return@setAnalyzer
                         }
                         val rotation = imageProxy.imageInfo.rotationDegrees
@@ -352,23 +406,30 @@ fun CameraScannerPanel(
 
                         // Item 3: Fast Rust zero-copy blur gate (<0.2ms) drops motion-blurred frames early
                         val nativeMetrics = NativeSlipEngine.sharpnessAndLight(imageProxy)
-                        if (nativeMetrics != null && nativeMetrics.first < 12f) {
-                            imageProxy.close()
+                        if (nativeMetrics != null && nativeMetrics.first < 6f && ++softFrames % 2 != 0) {
+                            finish()
                             return@setAnalyzer
                         }
 
-                        val inputImage = InputImage.fromMediaImage(mediaImage, rotation)
+                        val inputImage: InputImage
                         val task = try {
+                            inputImage = InputImage.fromMediaImage(mediaImage, rotation)
                             scanner.process(inputImage)
                         } catch (_: Exception) {
-                            imageProxy.close()
+                            finish()
                             return@setAnalyzer
                         }
-                        task.continueWith(workerExecutor) { result ->
+                        task.continueWith(scanExecutor) { result ->
+                            if (disposed.get() || token != generation) throw java.util.concurrent.CancellationException()
                             val mlDoneNs = System.nanoTime()
                             val codes = if (result.isSuccessful) result.result else emptyList()
                             val missed = codes.none { !it.rawValue.isNullOrBlank() }
                             val backup = if (missed) fallback.read(imageProxy) else null
+                            if (codes.isEmpty() && backup == null) scene = sceneSamples(imageProxy)
+                            if (missed) finderBox = fallback.qrCorners?.let { pts ->
+                                android.graphics.Rect(pts.minOf { it.x }, pts.minOf { it.y },
+                                    pts.maxOf { it.x }, pts.maxOf { it.y })
+                            }
                             timing.record(startNs, mlDoneNs, System.nanoTime(), backup != null || codes.any { !it.rawValue.isNullOrBlank() })
                             val raws = codes.mapNotNull { it.rawValue?.trim()?.takeIf(String::isNotEmpty) }
                             val rawQr = backup?.trim() ?: raws.singleOrNull()
@@ -383,21 +444,54 @@ fun CameraScannerPanel(
                                         android.graphics.Rect(pts.minOf { it.x }, pts.minOf { it.y },
                                             pts.maxOf { it.x }, pts.maxOf { it.y })
                                     }
-                                    val roi = SlipLayout.computeAmountRoi(rawQr, region, uprightW, uprightH)
-                                    val roiBmp = roi?.let { NativeSlipEngine.cropUprightRoiBitmap(imageProxy, it) }
-                                    val fromRoi = if (roi != null && roiBmp != null) {
-                                        try {
-                                            val roiText = com.google.android.gms.tasks.Tasks.await(
-                                                textReader.process(InputImage.fromBitmap(roiBmp, 0))
-                                            )
-                                            SlipLayout.read(rawQr, roiText, region, corners, uprightW, roi.left, roi.top)
-                                        } finally {
-                                            roiBmp.recycle()
+                                    if (lastReadQr != rawQr) {
+                                        lastReadQr = rawQr
+                                        preferredTurn = null
+                                        alternate = 0
+                                    }
+                                    val first = preferredTurn ?: SlipRotation.estimate(corners)
+                                    slipTurn = first
+                                    // Some decoders return screen-ordered corners. Probe one extra
+                                    // orientation per missed frame and remember the successful one.
+                                    val second = (first + intArrayOf(180, 90, 270)[alternate % 3]) % 360
+                                    fun readTurn(turn: Int): Long? {
+                                        val pose = SlipRotation(turn, uprightW, uprightH)
+                                        val rect = pose.box(region)
+                                        val pts = pose.corners(corners)
+                                        val degrees = (rotation + turn) % 360
+                                        val roi = SlipLayout.computeAmountRoi(rawQr, rect, pose.width, pose.height)
+                                        val inverse = SlipRotation((360 - turn) % 360, pose.width, pose.height)
+                                        fun locate(box: android.graphics.Rect) { target = inverse.box(box) }
+                                        if (turn == first && roi != null) locate(roi)
+                                        val bmp = roi?.let { NativeSlipEngine.cropUprightRoiBitmap(imageProxy, it, degrees) }
+                                        if (roi != null && bmp != null) {
+                                            val factor = SlipLayout.magnification(rect, roi)
+                                            var enlarged: android.graphics.Bitmap? = null
+                                            try {
+                                                if (factor > 1) enlarged = android.graphics.Bitmap.createScaledBitmap(
+                                                    bmp, bmp.width * factor, bmp.height * factor, true)
+                                                val txt = com.google.android.gms.tasks.Tasks.await(
+                                                    textReader.process(InputImage.fromBitmap(enlarged ?: bmp, 0)))
+                                                val value = SlipLayout.read(rawQr, txt, rect, pts, pose.width,
+                                                    roi.left, roi.top, factor, roi.width(), ::locate)
+                                                if (value != null) return value
+                                            } finally {
+                                                enlarged?.recycle()
+                                                bmp.recycle()
+                                            }
                                         }
-                                    } else null
-                                    fromRoi ?: run {
-                                        val fullText = com.google.android.gms.tasks.Tasks.await(textReader.process(inputImage))
-                                        SlipLayout.read(rawQr, fullText, region, corners, uprightW)
+                                        if (turn != first && bmp != null) return null
+                                        val full = if (turn == 0) inputImage else InputImage.fromMediaImage(mediaImage, degrees)
+                                        val txt = com.google.android.gms.tasks.Tasks.await(textReader.process(full))
+                                        return SlipLayout.read(rawQr, txt, rect, pts, pose.width, onAmount = ::locate)
+                                    }
+                                    val primary = readTurn(first)
+                                    if (primary != null) {
+                                        preferredTurn = first
+                                        primary
+                                    } else {
+                                        alternate = (alternate + 1) % 3
+                                        readTurn(second)?.also { preferredTurn = second }
                                     }
                                 }.getOrNull()
                             } else null
@@ -408,6 +502,10 @@ fun CameraScannerPanel(
                         }.addOnSuccessListener { (barcodes, backup, readings) ->
                                 val (light, observed, candidate) = readings
                                 if (token != generation || isResolved) return@addOnSuccessListener
+                                amountBox = target?.let {
+                                    mapBoundingBoxToView(it, imgW, imgH, rotation, previewView.width,
+                                        previewView.height, useFrontCamera).takeUnless { b -> b.isEmpty }
+                                }
                                 if (light != null) {
                                     stableSamples = if (previousLight == light) stableSamples + 1 else 1
                                     previousLight = light
@@ -441,10 +539,10 @@ fun CameraScannerPanel(
                                     (if (it.rawValue.isNullOrBlank()) 0f else 10000f) - distance
                                 }
                                 val raw = backup ?: qr?.rawValue
-                                val box = if (backup == null) qr?.boundingBox else {
-                                    val w = if (rotation % 180 == 0) imgW else imgH
-                                    val h = if (rotation % 180 == 0) imgH else imgW
-                                    android.graphics.Rect(0, 0, w, h)
+                                val box = if (backup != null) finderBox else qr?.boundingBox ?: finderBox
+                                if (box == null && !manualZoom && !isDemo && barcodes.isEmpty() && backup == null) {
+                                    changeZoom(autoZoom.missing(android.os.SystemClock.elapsedRealtime(),
+                                        zoomRatio, maxZoom, useFrontCamera, scene))
                                 }
                                 if (box != null && !isResolved) {
                                     val mapped = mapBoundingBoxToView(
@@ -462,14 +560,18 @@ fun CameraScannerPanel(
                                     if (mapped.isEmpty) return@addOnSuccessListener
                                     val searching = raw.isNullOrBlank()
                                     val needsAmount = !searching && candidate == null && SlipCheck.validQr(raw.orEmpty().trim())
-                                    if (!manualZoom && backup == null && barcodes.size == 1 && (searching || needsAmount)
+                                    if (!manualZoom && barcodes.size <= 1 && (searching || needsAmount)
                                         && now >= lastAssist - 200L && !mismatched.containsKey(raw.orEmpty().trim())) {
-                                        val fw = (if (rotation % 180 == 0) imgW else imgH).toFloat()
-                                        val fh = (if (rotation % 180 == 0) imgH else imgW).toFloat()
+                                        val pose = SlipRotation(slipTurn, if (rotation % 180 == 0) imgW else imgH,
+                                            if (rotation % 180 == 0) imgH else imgW)
+                                        val aligned = pose.box(box) ?: box
+                                        val fw = pose.width.toFloat()
+                                        val fh = pose.height.toFloat()
                                         val next = autoZoom.target(android.os.SystemClock.elapsedRealtime(), zoomRatio,
-                                            maxZoom, box.exactCenterX() / fw, box.exactCenterY() / fh,
-                                            box.width() / fw, box.height() / fh, needsAmount,
-                                            needsAmount && SlipLayout.isKBank(raw.orEmpty().trim()))
+                                            maxZoom, aligned.exactCenterX() / fw, aligned.exactCenterY() / fh,
+                                            aligned.width() / fw, aligned.height() / fh, needsAmount,
+                                            needsAmount && SlipLayout.isKBank(raw.orEmpty().trim()),
+                                            needsAmount && SlipLayout.isKrungthai(raw.orEmpty().trim()))
                                         changeZoom(next)
                                     }
                                     if (raw.isNullOrBlank()) {
@@ -486,8 +588,8 @@ fun CameraScannerPanel(
                                         val direction = when {
                                             ratio > .93f -> "ถอยสลิปออกอีกนิด ให้เห็น QR ครบ"
                                             offset > guide * .26f -> "ให้เห็นทั้งยอดและ QR ในภาพ"
-                                            ratio < .18f -> "ขยับเข้าใกล้ · ให้เห็นยอดและ QR"
-                                            else -> "ระยะพอดี · ถือสลิปให้นิ่ง"
+                                            ratio < .18f && (manualZoom || zoomRatio >= maxZoom - .05f) -> "ขยับเข้าใกล้ · ให้เห็นยอดและ QR"
+                                            else -> "ถือสลิปนิ่ง ๆ · กำลังอ่าน QR"
                                         }
                                         directionCount = if (stable && lastDirection == direction) directionCount + 1 else 1
                                         lastDirection = direction
@@ -550,7 +652,7 @@ fun CameraScannerPanel(
                                 }
                             }
                             .addOnCompleteListener {
-                                imageProxy.close()
+                                finish()
                             }
                     }
                 }
@@ -594,12 +696,11 @@ fun CameraScannerPanel(
                         val cm = (100f / minFocusDist).toInt().coerceIn(5, 40)
                         "ให้เห็น QR และยอดพร้อมกัน · ห่างอย่างน้อย ~$cm ซม."
                     } else {
-                        "ยื่นสลิปให้เห็น QR และยอดเงินพร้อมกัน"
+                        "ถือสลิปนิ่ง ๆ ให้เห็นยอดและ QR กลางภาพ"
                     }
                 }
 
-                // Start from the full frame before auto acquisition.
-                val initialZoom = 1f
+                val initialZoom = if (manualZoom || isDemo) 1f else autoZoom.start(front, maxZoom)
                 zoomRatio = initialZoom
                 cam.cameraControl.setZoomRatio(initialZoom)
 
@@ -639,10 +740,8 @@ fun CameraScannerPanel(
             } catch (_: Exception) {
             }
             generation++
-            textReader.close()
-            scanner.close()
-            executor.shutdown()
-            workerExecutor.shutdown()
+            disposed.set(true)
+            releaseWhenIdle()
         }
     }
 
@@ -714,7 +813,7 @@ fun CameraScannerPanel(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(235.dp)
+                .height(if (wide) (config.screenHeightDp - 190).coerceIn(110, 300).dp else 235.dp)
                 .clip(RoundedCornerShape(16.dp))
                 .background(Color(0xFF10251E))
         ) {
@@ -729,15 +828,17 @@ fun CameraScannerPanel(
                 focusTap = focusTap,
                 modifier = Modifier.fillMaxSize()
             )
+            if (!isResolved) amountBox?.let { AmountOverlay(it, feedbackState == ScanBoxState.ERROR) }
             if (!isDemo && maxZoom > 1f) {
                 FilledTonalButton(
                     onClick = {
                         manualZoom = !manualZoom
                         if (!manualZoom) {
                             autoZoom = SlipZoom()
+                            amountBox = null
                             lastBoxSeenAt = 0L
                             lastAssist = 0L
-                            changeZoom(1f)
+                            changeZoom(autoZoom.start(useFrontCamera, maxZoom))
                         }
                     },
                     modifier = Modifier.align(Alignment.TopStart).padding(horizontal = 8.dp),
@@ -885,14 +986,16 @@ private fun RealtimeQrOverlay(
         val w = size.width
         val h = size.height
 
-        // 1. Draw real-time tracking bounding box if a QR is detected
-        if (trackedBox != null && animRight > animLeft && animBottom > animTop) {
-            val l = animLeft.coerceIn(0f, w)
-            val t = animTop.coerceIn(0f, h)
-            val r = animRight.coerceIn(l + 10f, w)
-            val b = animBottom.coerceIn(t + 10f, h)
-            val bw = r - l
-            val bh = b - t
+        // Animation can overshoot any edge, especially while zooming or resizing.
+        // Clip independently, then check the visible span before drawing brackets.
+        if (w <= 0f || h <= 0f) return@Canvas
+        val left = animLeft.coerceIn(0f, w)
+        val top = animTop.coerceIn(0f, h)
+        val right = animRight.coerceIn(0f, w)
+        val bottom = animBottom.coerceIn(0f, h)
+        if (trackedBox != null && right - left >= 10f && bottom - top >= 10f) {
+            val bw = right - left
+            val bh = bottom - top
 
             val boxColor = when (trackedBox.state) {
                 ScanBoxState.VALID -> Color(0xFF22C55E)
@@ -904,14 +1007,14 @@ private fun RealtimeQrOverlay(
             // Soft glowing fill
             drawRoundRect(
                 color = boxColor.copy(alpha = 0.16f * pulseAlpha),
-                topLeft = Offset(l, t),
+                topLeft = Offset(left, top),
                 size = Size(bw, bh),
                 cornerRadius = CornerRadius(24f, 24f)
             )
             // Outer border
             drawRoundRect(
                 color = boxColor.copy(alpha = pulseAlpha),
-                topLeft = Offset(l, t),
+                topLeft = Offset(left, top),
                 size = Size(bw, bh),
                 cornerRadius = CornerRadius(24f, 24f),
                 style = Stroke(width = 6f)
@@ -920,17 +1023,17 @@ private fun RealtimeQrOverlay(
             val cornerLen = min(bw, bh).coerceAtMost(84f) * 0.28f
             val sw = 11f
             // TL
-            drawLine(boxColor, Offset(l, t), Offset(l + cornerLen, t), sw, StrokeCap.Round)
-            drawLine(boxColor, Offset(l, t), Offset(l, t + cornerLen), sw, StrokeCap.Round)
+            drawLine(boxColor, Offset(left, top), Offset(left + cornerLen, top), sw, StrokeCap.Round)
+            drawLine(boxColor, Offset(left, top), Offset(left, top + cornerLen), sw, StrokeCap.Round)
             // TR
-            drawLine(boxColor, Offset(r - cornerLen, t), Offset(r, t), sw, StrokeCap.Round)
-            drawLine(boxColor, Offset(r, t), Offset(r, t + cornerLen), sw, StrokeCap.Round)
+            drawLine(boxColor, Offset(right - cornerLen, top), Offset(right, top), sw, StrokeCap.Round)
+            drawLine(boxColor, Offset(right, top), Offset(right, top + cornerLen), sw, StrokeCap.Round)
             // BL
-            drawLine(boxColor, Offset(l, b), Offset(l + cornerLen, b), sw, StrokeCap.Round)
-            drawLine(boxColor, Offset(l, b - cornerLen), Offset(l, b), sw, StrokeCap.Round)
+            drawLine(boxColor, Offset(left, bottom), Offset(left + cornerLen, bottom), sw, StrokeCap.Round)
+            drawLine(boxColor, Offset(left, bottom - cornerLen), Offset(left, bottom), sw, StrokeCap.Round)
             // BR
-            drawLine(boxColor, Offset(r - cornerLen, b), Offset(r, b), sw, StrokeCap.Round)
-            drawLine(boxColor, Offset(r, b - cornerLen), Offset(r, b), sw, StrokeCap.Round)
+            drawLine(boxColor, Offset(right - cornerLen, bottom), Offset(right, bottom), sw, StrokeCap.Round)
+            drawLine(boxColor, Offset(right, bottom - cornerLen), Offset(right, bottom), sw, StrokeCap.Round)
         } else {
             // 2. Idle guide reticle in center + smooth animated scan line
             val side = min(w, h) * 0.66f
@@ -974,5 +1077,34 @@ private fun RealtimeQrOverlay(
                 style = Stroke(width = 4f)
             )
         }
+    }
+}
+
+@Composable
+private fun AmountOverlay(box: RectF, error: Boolean) {
+    val left by animateFloatAsState(box.left, tween(110), label = "amountLeft")
+    val top by animateFloatAsState(box.top, tween(110), label = "amountTop")
+    val right by animateFloatAsState(box.right, tween(110), label = "amountRight")
+    val bottom by animateFloatAsState(box.bottom, tween(110), label = "amountBottom")
+    val sweep by rememberInfiniteTransition(label = "amount").animateFloat(
+        .04f, .96f, infiniteRepeatable(tween(850, easing = LinearEasing), RepeatMode.Reverse),
+        label = "amountSweep")
+    val paint = remember { android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.WHITE
+        isFakeBoldText = true
+        setShadowLayer(5f, 0f, 1f, android.graphics.Color.BLACK)
+    } }
+    Canvas(Modifier.fillMaxSize()) {
+        if (right <= left || bottom <= top) return@Canvas
+        val tint = if (error) Color(0xFFFF6868) else Color(0xFFFFCF53)
+        val radius = 6.dp.toPx()
+        drawRoundRect(tint, Offset(left, top), Size(right-left, bottom-top),
+            androidx.compose.ui.geometry.CornerRadius(radius), style = Stroke(2.dp.toPx()))
+        val x = left + sweep * (right - left)
+        if (!error) drawLine(tint.copy(alpha = .72f), Offset(x, top), Offset(x, bottom), 2.dp.toPx())
+        paint.textSize = 14.dp.toPx()
+        val title = if (error) "ตรวจสอบยอด" else "ยอดเงิน"
+        val y = if (top > paint.textSize + radius) top - radius else bottom + paint.textSize + radius
+        drawContext.canvas.nativeCanvas.drawText(title, left.coerceAtMost((size.width - paint.measureText(title)).coerceAtLeast(0f)), y, paint)
     }
 }

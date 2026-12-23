@@ -1,12 +1,13 @@
 [package]
 name = "paylens_native"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
+jni-sys = "=0.3.0"
 
 [profile.release]
 opt-level = 3

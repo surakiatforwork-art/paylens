@@ -18,6 +18,26 @@ internal class CenterQrReader {
     var qrCorners: Array<android.graphics.Point>? = null
         private set
     private var resultPoints: Array<com.google.zxing.ResultPoint>? = null
+    // Finder patterns only guide metering and zoom. Never use them as a decoded slip.
+    private val finders = ArrayList<com.google.zxing.ResultPoint>(8)
+    private val hints = mapOf(com.google.zxing.DecodeHintType.NEED_RESULT_POINT_CALLBACK to
+        com.google.zxing.ResultPointCallback { point ->
+            if (point is com.google.zxing.qrcode.detector.FinderPattern && finders.size < 8)
+                finders.add(point)
+        })
+
+    private fun triangle(): Array<com.google.zxing.ResultPoint>? {
+        for (a in finders) for (b in finders) for (c in finders) {
+            if (a === b || b === c || c === a) continue
+            val ab = com.google.zxing.ResultPoint.distance(a, b)
+            val bc = com.google.zxing.ResultPoint.distance(b, c)
+            if (ab < 24f || bc / ab !in .78f..1.28f) continue
+            val dot = (a.x-b.x)*(c.x-b.x) + (a.y-b.y)*(c.y-b.y)
+            if (kotlin.math.abs(dot) <= .22f * ab * bc) return arrayOf(a,b,c)
+        }
+        return null
+    }
+
     private val reader = QRCodeReader()
 
     @Synchronized fun read(frame: ImageProxy): String? {
@@ -25,7 +45,7 @@ internal class CenterQrReader {
         qrCorners = null
         resultPoints = null
         val now = SystemClock.elapsedRealtime()
-        if (now - lastAttempt < 350) return null
+        if (now - lastAttempt < 180) return null
         lastAttempt = now
         return try {
             val y = frame.planes.first()
@@ -86,7 +106,7 @@ internal class CenterQrReader {
             // ZXing returns bottom-left, top-left and top-right finder centres.
             // The 33-module Mini QR has 26 modules between finder centres.
             val pts = resultPoints
-            if (decoded != null && pts != null && pts.size >= 3) {
+            if (pts != null && pts.size >= 3) {
                 val a = pts[1]
                 val b = pts[2]
                 val c = pts[0]
@@ -114,8 +134,10 @@ internal class CenterQrReader {
     private fun decode(side: Int): String? {
         return try {
             val src = PlanarYUVLuminanceSource(bytes, side, side, 0, 0, side, side, false)
-            reader.decode(BinaryBitmap(HybridBinarizer(src))).also { resultPoints = it.resultPoints }.text?.takeIf { it.isNotBlank() }
+            finders.clear()
+            reader.decode(BinaryBitmap(HybridBinarizer(src)), hints).also { resultPoints = it.resultPoints }.text?.takeIf { it.isNotBlank() }
         } catch (_: com.google.zxing.ReaderException) {
+            if (resultPoints == null) resultPoints = triangle()
             null
         } finally {
             reader.reset()

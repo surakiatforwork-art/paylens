@@ -63,19 +63,20 @@ internal object SlipCheck {
 
 internal class AmountMismatch(message: String) : Exception(message)
 
-/** Sliding-window temporal consensus (2 matching frames within last 4 readings / 2.0s). */
+/** Sliding-window temporal consensus (at least two matching readings and 60% of the last five valid readings / 2s). */
 internal class SlipFrames {
     private data class Reading(val qr: String, val amount: Long, val time: Long)
-    private val window = ArrayDeque<Reading>(4)
+    private val window = ArrayDeque<Reading>(5)
 
     fun accept(qr: String, amount: Long?, now: Long): Boolean {
         while (window.isNotEmpty() && now - window.first().time > 2000L) {
             window.removeFirst()
         }
         if (qr.isBlank() || amount == null) return false
-        val matches = window.count { it.qr == qr && it.amount == amount }
-        if (window.size >= 4) window.removeFirst()
+        if (window.lastOrNull()?.qr != qr) window.clear()
+        if (window.size >= 5) window.removeFirst()
         window.addLast(Reading(qr, amount, now))
-        return matches >= 1
+        val matches = window.count { it.amount == amount }
+        return matches >= 2 && matches * 5 >= window.size * 3
     }
 }

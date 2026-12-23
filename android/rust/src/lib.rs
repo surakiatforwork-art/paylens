@@ -1,61 +1,42 @@
-use std::ffi::c_void;
+use jni_sys::{
+    JNIEnv, jobject as JByteBuffer, jclass as JClass, jbyteArray as JByteArray,
+    jintArray as JIntArray, jint as JInt, jfloat as JFloat, jboolean as JBoolean,
+    JNI_FALSE, JNI_TRUE,
+};
 
-// Standard JNI ABI types & vtable indices (stable across all Android/JVM versions)
-type JNIEnvPtr = *mut *const *const c_void;
-type JObject = *mut c_void;
-type JClass = JObject;
-type JByteArray = JObject;
-type JIntArray = JObject;
-type JByteBuffer = JObject;
-type JInt = i32;
-type JLong = i64;
-type JFloat = f32;
-type JBoolean = u8;
-const JNI_FALSE: JBoolean = 0;
-const JNI_TRUE: JBoolean = 1;
+type JNIEnvPtr = *mut JNIEnv;
 
-// JNINativeInterface table indices per JNI specification
-const FN_SET_BYTE_ARRAY_REGION: usize = 208;
-const FN_SET_INT_ARRAY_REGION: usize = 209;
-const FN_GET_DIRECT_BUFFER_ADDRESS: usize = 229;
-const FN_GET_DIRECT_BUFFER_CAPACITY: usize = 230;
+// Only borrow the camera plane during the current synchronous JNI invocation.
+// Use named JNI bindings for both ABIs, never handwritten table offsets.
+unsafe fn get_direct_slice<'a>(env: JNIEnvPtr, buf: JByteBuffer, width: i32, height: i32,
+                               stride: i32) -> Option<&'a [u8]> {
+    if buf.is_null() || width <= 0 || height <= 0 || stride < width { return None; }
+    let table = (*env.as_ref()?).as_ref()?;
+    let needed = (height as usize - 1).checked_mul(stride as usize)?.checked_add(width as usize)?;
+    let capacity = table.GetDirectBufferCapacity?(env, buf);
+    if capacity < needed as i64 || needed > isize::MAX as usize { return None; }
+    let addr = table.GetDirectBufferAddress?(env, buf);
+    if addr.is_null() { return None; }
+    Some(std::slice::from_raw_parts(addr.cast(), needed))
+}
 
-unsafe fn get_direct_slice<'a>(env: JNIEnvPtr, buf: JByteBuffer) -> Option<&'a [u8]> {
-    if env.is_null() || buf.is_null() {
-        return None;
-    }
-    let table = *env;
-    let get_addr: extern "system" fn(JNIEnvPtr, JObject) -> *mut c_void =
-        std::mem::transmute(*table.add(FN_GET_DIRECT_BUFFER_ADDRESS));
-    let get_cap: extern "system" fn(JNIEnvPtr, JObject) -> JLong =
-        std::mem::transmute(*table.add(FN_GET_DIRECT_BUFFER_CAPACITY));
-    let addr = get_addr(env, buf);
-    let cap = get_cap(env, buf);
-    if addr.is_null() || cap <= 0 {
-        return None;
-    }
-    Some(std::slice::from_raw_parts(addr as *const u8, cap as usize))
+unsafe fn fits(env: JNIEnvPtr, arr: jni_sys::jarray, n: usize) -> bool {
+    if env.is_null() || arr.is_null() || n == 0 || n > i32::MAX as usize { return false; }
+    let Some(table) = (*env).as_ref() else { return false; };
+    table.GetArrayLength.is_some_and(|len| len(env, arr) >= n as i32)
 }
 
 unsafe fn set_int_array(env: JNIEnvPtr, arr: JIntArray, values: &[i32]) -> bool {
-    if env.is_null() || arr.is_null() || values.is_empty() {
-        return false;
-    }
-    let table = *env;
-    let set_region: extern "system" fn(JNIEnvPtr, JIntArray, JInt, JInt, *const JInt) =
-        std::mem::transmute(*table.add(FN_SET_INT_ARRAY_REGION));
-    set_region(env, arr, 0, values.len() as JInt, values.as_ptr());
+    if !fits(env, arr, values.len()) { return false; }
+    let Some(set) = (**env).SetIntArrayRegion else { return false; };
+    set(env, arr, 0, values.len() as JInt, values.as_ptr());
     true
 }
 
 unsafe fn set_byte_array(env: JNIEnvPtr, arr: JByteArray, values: &[u8]) -> bool {
-    if env.is_null() || arr.is_null() || values.is_empty() {
-        return false;
-    }
-    let table = *env;
-    let set_region: extern "system" fn(JNIEnvPtr, JByteArray, JInt, JInt, *const i8) =
-        std::mem::transmute(*table.add(FN_SET_BYTE_ARRAY_REGION));
-    set_region(env, arr, 0, values.len() as JInt, values.as_ptr() as *const i8);
+    if !fits(env, arr, values.len()) { return false; }
+    let Some(set) = (**env).SetByteArrayRegion else { return false; };
+    set(env, arr, 0, values.len() as JInt, values.as_ptr().cast());
     true
 }
 
@@ -77,8 +58,8 @@ pub unsafe extern "system" fn Java_com_paylens_app_NativeSlipEngine_nativeSharpn
     if w < 16 || h < 16 || stride < w {
         return 100.0;
     }
-    let data = match get_direct_slice(env, y_buffer) {
-        Some(s) if s.len() >= (h - 1) * stride + w => s,
+    let data = match get_direct_slice(env, y_buffer, width, height, row_stride) {
+        Some(s) => s,
         _ => return 100.0,
     };
 
@@ -172,8 +153,8 @@ pub unsafe extern "system" fn Java_com_paylens_app_NativeSlipEngine_nativePrepar
     if w < 32 || h < 32 || stride < w {
         return JNI_FALSE;
     }
-    let data = match get_direct_slice(env, y_buffer) {
-        Some(s) if s.len() >= (h - 1) * stride + w => s,
+    let data = match get_direct_slice(env, y_buffer, width, height, row_stride) {
+        Some(s) => s,
         _ => return JNI_FALSE,
     };
 
@@ -218,7 +199,7 @@ pub unsafe extern "system" fn Java_com_paylens_app_NativeSlipEngine_nativePrepar
     } else {
         0
     };
-    set_int_array(env, out_stats, &[light, low, high]);
+    if !set_int_array(env, out_stats, &[light, low, high]) { return JNI_FALSE; }
 
     if enhance != 0 && (8..=115).contains(&(high - low)) {
         let gain = (225.0f32 / (high - low) as f32).min(12.0);
@@ -278,17 +259,27 @@ pub unsafe extern "system" fn Java_com_paylens_app_NativeSlipEngine_nativeCropUp
     let w = width as usize;
     let h = height as usize;
     let stride = row_stride as usize;
+    let (uw, uh) = match rotation {
+        0 | 180 => (width, height),
+        90 | 270 => (height, width),
+        _ => return JNI_FALSE,
+    };
+    if left < 0 || top < 0 || right <= left || bottom <= top || right > uw || bottom > uh {
+        return JNI_FALSE;
+    }
     let rw = (right - left) as usize;
     let rh = (bottom - top) as usize;
     if rw == 0 || rh == 0 || w == 0 || h == 0 || stride < w {
         return JNI_FALSE;
     }
-    let data = match get_direct_slice(env, y_buffer) {
-        Some(s) if s.len() >= (h - 1) * stride + w => s,
+    let data = match get_direct_slice(env, y_buffer, width, height, row_stride) {
+        Some(s) => s,
         _ => return JNI_FALSE,
     };
 
-    let mut out = vec![0i32; rw * rh];
+    let Some(count) = rw.checked_mul(rh) else { return JNI_FALSE; };
+    if !fits(env, out_argb, count) { return JNI_FALSE; }
+    let mut out = vec![0i32; count];
     let rot = ((rotation % 360) + 360) % 360;
     for dy in 0..rh {
         let uy = top as usize + dy;

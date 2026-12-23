@@ -13,9 +13,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -149,6 +154,8 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun PayLensApp(store: PaymentStore) {
+    val screen = androidx.compose.ui.platform.LocalConfiguration.current
+    val landscape = screen.screenWidthDp > screen.screenHeightDp
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHost = remember { SnackbarHostState() }
@@ -159,7 +166,7 @@ private fun PayLensApp(store: PaymentStore) {
     var useFrontCamera by remember { mutableStateOf(store.isUseFrontCamera()) }
     var payments by remember { mutableStateOf(store.listPayments()) }
 
-    var digits by remember { mutableStateOf("") }
+    var calculator by remember { mutableStateOf(PayCalculator()) }
     var activePayment by remember { mutableStateOf<PaymentRecord?>(null) }
     var activeQrBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var successPayment by remember { mutableStateOf<PaymentRecord?>(null) }
@@ -221,33 +228,19 @@ private fun PayLensApp(store: PaymentStore) {
         checkUpdate(silent = true)
     }
 
-    fun currentAmountSatang(): Long {
-        val value = digits.toDoubleOrNull() ?: 0.0
-        return (value * 100.0).roundToLong()
-    }
-
     fun pressKey(k: String) {
-        when (k) {
-            "clear" -> digits = ""
-            "back" -> if (digits.isNotEmpty()) digits = digits.dropLast(1)
-            "." -> if (!digits.contains(".")) digits = (digits.ifEmpty { "0" }) + "."
-            else -> {
-                if (digits.contains(".") && digits.substringAfter(".").length >= 2) return
-                val next = (if (digits == "0") "" else digits) + k
-                if ((next.toDoubleOrNull() ?: 0.0) > 999999.99 || next.length > 9) return
-                digits = next
-            }
-        }
+        calculator = calculator.key(k)
     }
 
-    fun startPayment() {
-        val satang = currentAmountSatang()
-        if (satang < 1L) {
-            showToast("กรุณาระบุยอดเงิน")
-            return
-        }
+    fun openPayment(existing: PaymentRecord? = null) {
         try {
-            val record = store.createPayment(satang, demoMode)
+            val record = if (existing == null) {
+                val satang = requireNotNull(calculator.amount) { "กรุณาคำนวณยอดเงินให้ถูกต้อง" }
+                store.createPayment(satang, demoMode)
+            } else {
+                store.listPayments().firstOrNull { it.id == existing.id && it.status == "pending" }
+                    ?: error("รายการนี้ปิดแล้ว")
+            }
             val payload = if (record.demo) {
                 "PAYLENS-DEMO:${record.id}"
             } else {
@@ -307,7 +300,7 @@ private fun PayLensApp(store: PaymentStore) {
                 .padding(padding)
         ) {
             // Top bar
-            Surface(color = Color.White, tonalElevation = 0.dp) {
+            if (!landscape || selectedTab == 2) Surface(color = Color.White, tonalElevation = 0.dp) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -362,13 +355,14 @@ private fun PayLensApp(store: PaymentStore) {
 
             when (selectedTab) {
                 0 -> PayTab(
-                    amountSatang = currentAmountSatang(),
-                    recentPayments = payments.take(4),
+                    calculator = calculator,
                     onKey = ::pressKey,
-                    onCreatePayment = ::startPayment,
-                    onViewAll = { selectedTab = 1 }
+                    onCreatePayment = { openPayment() }
                 )
-                1 -> HistoryTab(payments = payments)
+                1 -> HistoryTab(payments, onResume = { openPayment(it) }, onCancel = {
+                    store.cancelPayment(it.id)
+                    refreshPayments()
+                })
                 2 -> SettingsTab(
                     proxy = proxy,
                     demoMode = demoMode,
@@ -400,10 +394,6 @@ private fun PayLensApp(store: PaymentStore) {
     activePayment?.let { payment ->
         Dialog(
             onDismissRequest = {
-                if (payment.status == "pending") {
-                    store.cancelPayment(payment.id)
-                    refreshPayments()
-                }
                 activePayment = null
                 activeQrBitmap = null
             },
@@ -413,12 +403,12 @@ private fun PayLensApp(store: PaymentStore) {
                 color = Color.White,
                 shape = RoundedCornerShape(24.dp),
                 modifier = Modifier
-                    .padding(12.dp)
+                    .padding(if (landscape) 4.dp else 12.dp)
                     .fillMaxWidth()
             ) {
                 Column(
                     modifier = Modifier
-                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .padding(if (landscape) 4.dp else 12.dp)
                         .verticalScroll(rememberScrollState())
                 ) {
                     Row(
@@ -426,8 +416,8 @@ private fun PayLensApp(store: PaymentStore) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column {
-                            Text(
+                        Column(Modifier.weight(1f)) {
+                            if (!landscape) Text(
                                 "PAYMENT REQUEST",
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.ExtraBold,
@@ -436,36 +426,32 @@ private fun PayLensApp(store: PaymentStore) {
                             )
                             Text(
                                 "แสดงยอดและ QR บนสลิป",
-                                fontSize = 20.sp,
+                                fontSize = if (landscape) 15.sp else 20.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color(0xFF20332E)
                             )
                         }
                         IconButton(
                             onClick = {
-                                if (payment.status == "pending") {
-                                    store.cancelPayment(payment.id)
-                                    refreshPayments()
-                                }
                                 activePayment = null
                                 activeQrBitmap = null
                             }
                         ) {
-                            Icon(Icons.Rounded.Close, contentDescription = "ปิด")
+                            Icon(Icons.Rounded.Close, contentDescription = "ปิด", modifier = Modifier.size(24.dp))
                         }
                     }
 
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(if (landscape) 0.dp else 10.dp))
 
                     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                        val isWide = maxWidth >= 600.dp
+                        val isWide = landscape || maxWidth >= 600.dp
                         val qrBlock: @Composable (Modifier) -> Unit = { mod ->
                             Column(
                                 modifier = mod
                                     .clip(RoundedCornerShape(18.dp))
                                     .background(Color(0xFFF6F9F6))
                                     .border(1.dp, PayLine, RoundedCornerShape(18.dp))
-                                    .padding(14.dp),
+                                    .padding(if (landscape) 5.dp else 14.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 if (payment.demo) {
@@ -483,10 +469,13 @@ private fun PayLensApp(store: PaymentStore) {
                                         )
                                     }
                                 }
+                                if (!payment.demo && payment.proxy != proxy) {
+                                    Text("พร้อมเพย์เดิมลงท้าย ${payment.proxy?.takeLast(4)}", color = Color(0xFF983B20))
+                                }
                                 activeQrBitmap?.let { bmp ->
                                     Box(
                                         modifier = Modifier
-                                            .size(165.dp)
+                                            .size(if (landscape) (screen.screenHeightDp - 174).coerceIn(110, 185).dp else 165.dp)
                                             .clip(RoundedCornerShape(12.dp))
                                             .background(Color.White)
                                             .border(1.dp, PayLine, RoundedCornerShape(12.dp))
@@ -521,7 +510,7 @@ private fun PayLensApp(store: PaymentStore) {
                                     .clip(RoundedCornerShape(18.dp))
                                     .background(Color(0xFFF6F9F6))
                                     .border(1.dp, PayLine, RoundedCornerShape(18.dp))
-                                    .padding(12.dp),
+                                    .padding(if (landscape) 4.dp else 12.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 if (!hasCameraPermission) {
@@ -533,7 +522,7 @@ private fun PayLensApp(store: PaymentStore) {
                                         verticalArrangement = Arrangement.Center
                                     ) {
                                         Text("ต้องอนุญาตสิทธิ์กล้องเพื่อสแกนสลิป", color = PayMuted)
-                                        Spacer(Modifier.height(10.dp))
+                                        Spacer(Modifier.height(if (landscape) 0.dp else 10.dp))
                                         Button(
                                             onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }
                                         ) {
@@ -563,7 +552,7 @@ private fun PayLensApp(store: PaymentStore) {
                                                 "บันทึกชำระแล้ว ${formatBaht(paid.amount)} บาท · ตรงกับภาพสลิป",
                                                 android.widget.Toast.LENGTH_SHORT
                                             ).show()
-                                            digits = ""
+                                            calculator = PayCalculator()
                                             refreshPayments()
                                             scope.launch {
                                                 ThaiSpeech.announcePayment(context, paid.amount, paid.demo)
@@ -580,7 +569,7 @@ private fun PayLensApp(store: PaymentStore) {
                                                 activePayment = null
                                                 activeQrBitmap = null
                                                 successPayment = paid
-                                                digits = ""
+                                                calculator = PayCalculator()
                                                 refreshPayments()
                                                 scope.launch {
                                                     ThaiSpeech.announcePayment(context, paid.amount, true)
@@ -602,7 +591,7 @@ private fun PayLensApp(store: PaymentStore) {
 
                         if (isWide) {
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                qrBlock(Modifier.weight(1f))
+                                qrBlock(Modifier.weight(if (landscape) .75f else 1f))
                                 camBlock(Modifier.weight(1f))
                             }
                         } else {
@@ -742,132 +731,163 @@ private fun PayLensApp(store: PaymentStore) {
 
 @Composable
 private fun PayTab(
-    amountSatang: Long,
-    recentPayments: List<PaymentRecord>,
+    calculator: PayCalculator,
     onKey: (String) -> Unit,
-    onCreatePayment: () -> Unit,
-    onViewAll: () -> Unit
+    onCreatePayment: () -> Unit
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Color.White),
-            shape = RoundedCornerShape(20.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .border(1.dp, PayLine, RoundedCornerShape(20.dp))
-        ) {
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val result = calculator.display
+    val amount = calculator.amount
+    val pulse = remember { androidx.compose.animation.core.Animatable(1f) }
+    LaunchedEffect(result) {
+        pulse.snapTo(.965f)
+        pulse.animateTo(1f, spring(stiffness = Spring.StiffnessMediumLow))
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 6.dp)) {
+        val wide = maxWidth > maxHeight
+        val compact = maxHeight < 450.dp
+        val gap = if (compact) 4.dp else 8.dp
+        val digitSize = when {
+            maxHeight < 225.dp -> 19.sp
+            compact -> 24.sp
+            maxHeight < 580.dp -> 28.sp
+            else -> 32.sp
+        }
+        val panelWidth = if (wide) (maxWidth - 12.dp) / 2.3f else maxWidth
+        val amountSize = with(androidx.compose.ui.platform.LocalDensity.current) {
+            ((panelWidth - 32.dp) / 6.5f).toSp().value.coerceIn(16f, 46f).sp
+        }
+        val summary: @Composable () -> Unit = {
             Column(
-                modifier = Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(PayMint)
+                    .padding(horizontal = 14.dp, vertical = if (compact) 5.dp else 10.dp),
+                horizontalAlignment = Alignment.End
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0xFFF2F7F3))
-                        .border(1.dp, Color(0xFFD9E9DD), RoundedCornerShape(16.dp))
-                        .padding(horizontal = 18.dp, vertical = 14.dp)
-                ) {
-                    Column {
-                        Text("ยอดรับชำระ", fontSize = 12.sp, color = PayMuted, fontWeight = FontWeight.SemiBold)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.Bottom,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = formatBaht(amountSatang),
-                                fontSize = 42.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = PayGreenDark
-                            )
-                            Surface(color = Color(0xFFDCEEE2), shape = RoundedCornerShape(8.dp)) {
-                                Text(
-                                    "THB",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = PayGreen,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-
+                Text("ยอดรับชำระ (บาท)", fontSize = 12.sp, color = PayMuted)
+                Text(
+                    calculator.expression.ifEmpty { "0" }.let { if (it.length > 42) "… " + it.takeLast(40) else it },
+                    modifier = Modifier.fillMaxWidth(),
+                    fontSize = if (compact) 13.sp else 16.sp,
+                    color = PayMuted, textAlign = TextAlign.End, maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                )
+                val display = amount?.let(::formatBaht) ?: result.let { if (it.length > 14) "เกินวงเงิน" else it }
+                Text(display, modifier = Modifier.scale(pulse.value), maxLines = 1,
+                    fontSize = if (calculator.error || calculator.outOfRange) minOf(amountSize.value, 23f).sp else amountSize,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = if (calculator.error || calculator.outOfRange) Color(0xFFAD3535) else PayGreenDark,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                if (calculator.outOfRange) Text("ยอดต้องอยู่ระหว่าง 0.01–999,999.99 บาท", fontSize = 10.sp, color = Color(0xFFAD3535))
+            }
+        }
+        val keypad: @Composable (Modifier) -> Unit = { bounds ->
+            Column(bounds, verticalArrangement = Arrangement.spacedBy(gap)) {
                 val rows = listOf(
-                    listOf("1", "2", "3"),
-                    listOf("4", "5", "6"),
-                    listOf("7", "8", "9"),
-                    listOf("clear", "0", ".")
+                    listOf("clear", "back", "÷"),
+                    listOf("7", "8", "9", "×"),
+                    listOf("4", "5", "6", "−"),
+                    listOf("1", "2", "3", "+"),
+                    listOf("0", ".", "=")
                 )
                 rows.forEach { row ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                    Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(gap)) {
                         row.forEach { key ->
-                            val isUtil = key == "clear" || key == "."
+                            val operator = key in setOf("+", "−", "×", "÷")
+                            val selected = operator && calculator.incomplete && calculator.terms.lastOrNull() == key
+                            val primary = key == "=" || selected
+                            val utility = key == "clear" || key == "back"
+                            val interactions = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+                            val pressed by interactions.collectIsPressedAsState()
+                            val scale by animateFloatAsState(if (pressed) .94f else 1f,
+                                spring(stiffness = Spring.StiffnessMedium), label = "keyScale")
                             OutlinedButton(
-                                onClick = { onKey(key) },
+                                onClick = {
+                                    haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                    onKey(key)
+                                },
+                                interactionSource = interactions,
                                 shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = if (isUtil) Color(0xFFF1F5F2) else Color.White,
-                                    contentColor = if (isUtil) Color(0xFF52685B) else Color(0xFF20332E)
+                                    containerColor = when {
+                                        primary -> PayGreen
+                                        operator -> PayMint
+                                        utility -> Color(0xFFEDF2EF)
+                                        else -> Color.White
+                                    },
+                                    contentColor = if (primary) Color.White else if (operator) PayGreenDark else Color(0xFF20332E)
                                 ),
                                 contentPadding = PaddingValues(0.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(54.dp)
+                                modifier = Modifier.weight(if (key == "clear" || key == "0") 2f else 1f)
+                                    .fillMaxHeight().scale(scale)
+                                    .then(if (key == "back") Modifier.semantics { contentDescription = "ลบตัวเลข" } else Modifier)
                             ) {
-                                Text(
-                                    text = if (key == "clear") "ล้าง" else key,
-                                    fontSize = if (key == "clear") 16.sp else 23.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                Text(when (key) { "clear" -> "AC"; "back" -> "⌫"; else -> key },
+                                    fontSize = if (utility) minOf(digitSize.value, 22f).sp else digitSize,
+                                    fontWeight = FontWeight.Bold)
                             }
                         }
                     }
                 }
-
-                Button(
-                    onClick = onCreatePayment,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(54.dp)
-                ) {
-                    Icon(Icons.Rounded.QrCode2, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("ยืนยันยอดและสร้าง QR", fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.width(6.dp))
-                    Icon(Icons.Rounded.ArrowForward, null, modifier = Modifier.size(18.dp))
+            }
+        }
+        val submit: @Composable () -> Unit = {
+            Button(
+                onClick = {
+                    haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                    onCreatePayment()
+                },
+                enabled = amount != null,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth().height(if (compact) 46.dp else 54.dp)
+            ) {
+                Icon(Icons.Rounded.QrCode2, null)
+                Spacer(Modifier.width(8.dp))
+                Text("สร้าง QR", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.width(6.dp))
+                Icon(Icons.Rounded.ArrowForward, null, modifier = Modifier.size(18.dp))
+            }
+        }
+        if (wide) {
+            Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(gap)) {
+                    summary()
+                    submit()
                 }
+                keypad(Modifier.weight(1.3f).fillMaxHeight())
+            }
+        } else {
+            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(gap)) {
+                summary()
+                keypad(Modifier.weight(1f).fillMaxWidth())
+                submit()
             }
         }
-
-        // Recent items
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text("รายการล่าสุด", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFF20332E))
-            TextButton(onClick = onViewAll) {
-                Text("ดูทั้งหมด", color = PayGreen, fontWeight = FontWeight.Bold)
-            }
-        }
-        PaymentListCard(recentPayments)
     }
 }
 
 @Composable
-private fun HistoryTab(payments: List<PaymentRecord>) {
+private fun HistoryTab(
+    payments: List<PaymentRecord>,
+    onResume: (PaymentRecord) -> Unit,
+    onCancel: (PaymentRecord) -> Unit
+) {
+    var cancelling by remember { mutableStateOf<PaymentRecord?>(null) }
+    cancelling?.let { p ->
+        AlertDialog(
+            onDismissRequest = { cancelling = null },
+            title = { Text("ยกเลิกรายการ ${formatBaht(p.amount)} บาท?") },
+            text = { Text(formatDateTime(p.created) + "\n" +
+                if (p.status == "paid") "เปลี่ยนสถานะใน PayLens เท่านั้น ไม่มีการคืนเงินผ่านธนาคาร"
+                else "รายการนี้จะยังอยู่ในประวัติ แต่จะเปิดรับชำระต่อไม่ได้") },
+            confirmButton = {
+                TextButton(onClick = { cancelling = null; onCancel(p) }) {
+                    Text("ยืนยันยกเลิก", color = Color(0xFFAD3535))
+                }
+            },
+            dismissButton = { TextButton(onClick = { cancelling = null }) { Text("กลับ") } }
+        )
+    }
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -894,33 +914,15 @@ private fun HistoryTab(payments: List<PaymentRecord>) {
             }
         } else {
             items(payments, key = { it.id }) { p ->
-                PaymentRowCard(p)
+                PaymentRowCard(p, { onResume(p) }, { cancelling = p })
             }
         }
     }
 }
 
 @Composable
-private fun PaymentListCard(items: List<PaymentRecord>) {
-    if (items.isEmpty()) {
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Color.White),
-            shape = RoundedCornerShape(18.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .border(1.dp, PayLine, RoundedCornerShape(18.dp))
-        ) {
-            Text("ยังไม่มีรายการรับชำระ", color = PayMuted, modifier = Modifier.padding(18.dp))
-        }
-        return
-    }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        items.forEach { p -> PaymentRowCard(p) }
-    }
-}
-
-@Composable
-private fun PaymentRowCard(p: PaymentRecord) {
+private fun PaymentRowCard(p: PaymentRecord, onResume: () -> Unit, onCancel: () -> Unit) {
+    val pending = p.status == "pending"
     val (label, bg, fg) = when (p.status) {
         "paid" -> Triple("สำเร็จ", Color(0xFFDCF4E4), Color(0xFF176D45))
         "cancelled" -> Triple("ยกเลิก", Color(0xFFEDF2EE), Color(0xFF5D7066))
@@ -932,6 +934,7 @@ private fun PaymentRowCard(p: PaymentRecord) {
         modifier = Modifier
             .fillMaxWidth()
             .border(1.dp, PayLine, RoundedCornerShape(16.dp))
+            .then(if (pending) Modifier.clickable(onClick = onResume) else Modifier)
     ) {
         Row(
             modifier = Modifier
@@ -970,6 +973,18 @@ private fun PaymentRowCard(p: PaymentRecord) {
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                 )
+            }
+        }
+        if (pending || p.status == "paid") {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onCancel) { Text("ยกเลิกรายการ", color = Color(0xFFAD3535)) }
+                if (pending) TextButton(onClick = onResume) {
+                    Icon(Icons.Rounded.QrCode2, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("เปิด QR และกล้อง", color = PayGreen)
+                }
             }
         }
     }

@@ -14,4 +14,6 @@ android/keystore.properties
 *.jks
 *.keystore
 *.apk
+*.ipa
+ios-artifact/
 
