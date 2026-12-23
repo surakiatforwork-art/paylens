@@ -4,6 +4,9 @@ on:
     branches: [ios-native]
     paths: ['ios/**', '.github/workflows/ios-ipa.yml']
   workflow_dispatch:
+concurrency:
+  group: paylens-ios-ipa
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -18,6 +21,13 @@ jobs:
           brew install xcodegen
           cd ios
           xcodegen generate
+      - name: Calculator smoke tests
+        run: |
+          printf 'import Foundation\n' > "$RUNNER_TEMP/calculator.swift"
+          sed -n '/^func money(/,/^enum PromptQR/{ /^enum PromptQR/!p; }' ios/PayLens/Core.swift >> "$RUNNER_TEMP/calculator.swift"
+          sed -n '/^struct Calculator/,$p' ios/PayLens/Core.swift >> "$RUNNER_TEMP/calculator.swift"
+          cat ios/CalculatorSmoke.swift >> "$RUNNER_TEMP/calculator.swift"
+          swift "$RUNNER_TEMP/calculator.swift"
       - name: Build native iOS app
         working-directory: ios
         run: |

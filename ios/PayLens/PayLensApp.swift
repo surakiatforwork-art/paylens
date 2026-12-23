@@ -98,7 +98,19 @@ struct RootView:View{
             Button("ยืนยันยกเลิก",role:.destructive){if let p=cancelTarget{ledger.cancel(p)};cancelTarget=nil}
             Button("กลับ",role:.cancel){cancelTarget=nil}
         }message:{Text("เปลี่ยนประวัติใน PayLens เท่านั้น")}
-        .alert(notice,isPresented:$showNotice){Button("ตกลง",role:.cancel){}}
+        .overlay(alignment:.top) {
+            if showNotice {
+                Text(notice).font(.subheadline.bold()).padding(12)
+                    .foregroundStyle(.white).background(green,in:Capsule())
+                    .padding(.top,8).transition(.move(edge:.top).combined(with:.opacity))
+                    .allowsHitTesting(false)
+            }
+        }
+        .task(id:showNotice) {
+            if showNotice { try? await Task.sleep(nanoseconds:2_000_000_000)
+                if !Task.isCancelled { withAnimation { showNotice=false } }
+            }
+        }
     }
     private var summary:some View{
         VStack(alignment:.trailing,spacing:3){
@@ -174,6 +186,16 @@ struct PaymentSheet:View{
             .onDisappear{camera.delivered=nil;camera.stop()}
         }
     }
+    private func trackingBox(_ rect:CGRect,width:CGFloat,height:CGFloat,origin:CGPoint,color:Color,label:String)->some View{
+        let r=rect.intersection(CGRect(x:0,y:0,width:1,height:1))
+        let w=r.isNull ? 0:max(0,r.width*width)
+        let h=r.isNull ? 0:max(0,r.height*height)
+        return RoundedRectangle(cornerRadius:6).stroke(color,lineWidth:2)
+            .overlay(alignment:.topLeading){Text(label).font(.caption2.bold()).foregroundStyle(color).padding(2).background(.black.opacity(0.6))}
+            .frame(width:w,height:h)
+            .position(x:origin.x+(r.isNull ? 0:r.midX*width),y:origin.y+(r.isNull ? 0:(1-r.midY)*height))
+            .animation(.easeOut(duration:0.12),value:rect)
+    }
     private func updateOrientation(){
         switch UIDevice.current.orientation{
         case .landscapeLeft:orientation = .landscapeRight
@@ -204,9 +226,21 @@ struct PaymentSheet:View{
                     if camera.denied{Text("อนุญาตกล้องในตั้งค่า iOS").foregroundStyle(.white)}
                     else{
                         GeometryReader{g in
-                            // Camera preview uses aspect fit; the guide stays visible even before detection.
-                            RoundedRectangle(cornerRadius:9).stroke(.green.opacity(0.85),style:StrokeStyle(lineWidth:3,dash:[24,10])).frame(width:min(g.size.width,g.size.height)*0.63,height:min(g.size.width,g.size.height)*0.63).position(x:g.size.width/2,y:g.size.height/2)
-                            if camera.reading.amountBox != nil{Text("อ่านยอดแล้ว").font(.caption.bold()).foregroundStyle(.yellow).padding(5).background(.black.opacity(0.7),in:Capsule()).position(x:g.size.width/2,y:g.size.height*0.85)}
+                            let reading=camera.reading
+                            let aspect=max(0.1,reading.frameAspect)
+                            let width=min(g.size.width,g.size.height*aspect)
+                            let height=width/aspect
+                            let origin=CGPoint(x:(g.size.width-width)/2,y:(g.size.height-height)/2)
+                            if let qr=reading.qr {
+                                trackingBox(qr,width:width,height:height,origin:origin,color:.green,label:"QR")
+                            }else{
+                                RoundedRectangle(cornerRadius:9).stroke(.green.opacity(0.85),style:StrokeStyle(lineWidth:3,dash:[24,10]))
+                                    .frame(width:min(g.size.width,g.size.height)*0.63,height:min(g.size.width,g.size.height)*0.63)
+                                    .position(x:g.size.width/2,y:g.size.height/2)
+                            }
+                            if let amount=reading.amountBox {
+                                trackingBox(amount,width:width,height:height,origin:origin,color:.yellow,label:"ยอดเงิน")
+                            }
                         }.allowsHitTesting(false)
                     }
                 }.clipShape(RoundedRectangle(cornerRadius:14))

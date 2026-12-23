@@ -2,8 +2,10 @@ import SwiftUI
 import AVFoundation
 import Vision
 import ImageIO
+import CoreImage
 
 struct SlipReading {
+    var frameAspect: CGFloat = 0.75
     var qr: CGRect?
     var amountBox: CGRect?
     var raw: String?
@@ -40,13 +42,36 @@ private enum SlipText {
               let baht=Int(s[a].replacingOccurrences(of:",",with:"")),let satang=Int(s[b]),baht*100+satang>0 else{return nil}
         return baht*100+satang
     }
-    static func amount(_ lines:[VNRecognizedTextObservation],bank:String,qr:CGRect,width:CGFloat,height:CGFloat)->(Int,CGRect)? {
+    // Vision uses normalized coordinates with the origin at the lower-left.
+    static func region(bank:String, qr:CGRect, width:CGFloat,height:CGFloat)->CGRect {
+        let unit=max(qr.width*width,qr.height*height)
+        let x=qr.midX,y=qr.midY,dx=unit/width,dy=unit/height
+        let r:CGRect
+        switch bank {
+        case "004": r=CGRect(x:x-4.9*dx,y:y-0.55*dy,width:4.55*dx,height:1.9*dy)
+        case "006": r=CGRect(x:x-1.15*dx,y:y-4.56*dy,width:2.02*dx,height:0.64*dy)
+        case "014": r=CGRect(x:x-2.4*dx,y:y+0.56*dy,width:3.65*dx,height:1.16*dy)
+        default: r=CGRect(x:0,y:0,width:1,height:1)
+        }
+        return r.intersection(CGRect(x:0,y:0,width:1,height:1))
+    }
+    static func rotate(_ box:CGRect, _ turn:Int)->CGRect {
+        switch turn {
+        case 1: return CGRect(x:box.minY,y:1-box.maxX,width:box.height,height:box.width)
+        case 2: return CGRect(x:1-box.maxX,y:1-box.maxY,width:box.width,height:box.height)
+        case 3: return CGRect(x:1-box.maxY,y:box.minX,width:box.height,height:box.width)
+        default:return box
+        }
+    }
+    static func amount(_ lines:[VNRecognizedTextObservation],bank:String,qr:CGRect,width:CGFloat,height:CGFloat,region:CGRect)->(Int,CGRect)? {
         let unit=max(qr.width*width,qr.height*height)
         guard unit>=24 else{return nil}
         var candidates:[(Int,CGRect)]=[]
         for line in lines {
             guard let t=line.topCandidates(1).first else{continue}
-            let s=t.string, box=line.boundingBox
+            let s=t.string, b=line.boundingBox
+            let box=CGRect(x:region.minX+b.minX*region.width,y:region.minY+b.minY*region.height,
+                           width:b.width*region.width,height:b.height*region.height)
             let u=(box.midX-qr.midX)*width/unit
             let v=(qr.midY-box.midY)*height/unit
             let isFee=s.localizedCaseInsensitiveContains("fee") || s.contains("ค่าธรรมเนียม") || s.contains("คงเหลือ")
@@ -59,7 +84,7 @@ private enum SlipText {
             }
             guard relevant else{continue}
             guard let n=parse(s) else{continue}
-            if isFee || t.confidence<0.60 || box.minX<=0.002 || box.maxX>=0.998{return nil}
+            if isFee || t.confidence<0.60 || b.minX<=0.002 || b.maxX>=0.998{return nil}
             candidates.append((n,box))
         }
         guard Set(candidates.map{$0.0}).count==1,let match=candidates.first else{return nil}
@@ -85,6 +110,9 @@ final class SlipCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     private var automatic=true
     private var front=true
     private var startTime=Date()
+    private var lastRaw=""
+    private var preferredTurn=0
+    private var probe=0
     private var orientation:AVCaptureVideoOrientation = .portrait
 
     func start(front:Bool) {
@@ -173,12 +201,36 @@ final class SlipCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
             }
             let box=code.boundingBox;lastSeen=now
             guard let bank=SlipText.bank(raw) else{publish(SlipReading(qr:box,message:"กรุณาแสดง QR บนสลิป"));return}
-            let text=VNRecognizeTextRequest();text.recognitionLevel = .accurate;text.usesLanguageCorrection=false;text.recognitionLanguages=["en-US"]
-            try handler.perform([text])
             let width=CGFloat(CVPixelBufferGetWidth(buffer)),height=CGFloat(CVPixelBufferGetHeight(buffer))
-            let amount=SlipText.amount(text.results ?? [],bank:bank,qr:box,width:width,height:height)
-            var r=SlipReading(qr:box,message:"กำลังค้นหายอดเงิน")
-            r.raw=raw;r.cents=amount?.0;r.amountBox=amount?.1
+            if raw != lastRaw { lastRaw=raw;preferredTurn=0;probe=0 }
+            let turn=probe == 0 ? preferredTurn:(preferredTurn+[0,2,1,3][probe])%4
+            let rotated=CIImage(cvPixelBuffer:buffer).oriented(forExifOrientation:[1,6,3,8][turn])
+            let posed=rotated.transformed(by:CGAffineTransform(translationX:-rotated.extent.minX,y:-rotated.extent.minY))
+            let w=posed.extent.width,h=posed.extent.height
+            let q=SlipText.rotate(box,turn)
+            let region=SlipText.region(bank:bank,qr:q,width:w,height:h)
+            var amount:(Int,CGRect)?
+            var predicted:CGRect?
+            if !region.isNull,region.width*w>=24,region.height*h>=18 {
+                predicted=SlipText.rotate(region,(4-turn)%4)
+                let pixels=CGRect(x:region.minX*w,y:region.minY*h,width:region.width*w,height:region.height*h)
+                let crop=posed.cropped(to:pixels)
+                let factor=min(3,max(1,190/max(q.width*w,q.height*h)))
+                let gain=min(factor,sqrt(1_200_000/max(1,pixels.width*pixels.height)))
+                let enlarged=crop.transformed(by:CGAffineTransform(translationX:-pixels.minX,y:-pixels.minY))
+                    .transformed(by:CGAffineTransform(scaleX:gain,y:gain))
+                let text=VNRecognizeTextRequest()
+                text.recognitionLevel = .accurate
+                text.usesLanguageCorrection=false
+                text.recognitionLanguages=["en-US"]
+                try VNImageRequestHandler(ciImage:enlarged,options:[:]).perform([text])
+                if let match=SlipText.amount(text.results ?? [],bank:bank,qr:q,width:w,height:h,region:region) {
+                    amount=(match.0,SlipText.rotate(match.1,(4-turn)%4))
+                }
+            }
+            if amount != nil{preferredTurn=turn;probe=0}else{probe=(probe+1)%4}
+            var r=SlipReading(frameAspect:width/height,qr:box,message:"กำลังค้นหายอดเงิน")
+            r.raw=raw;r.cents=amount?.0;r.amountBox=amount?.1 ?? predicted
             if let n=amount?.0 {
                 readings.removeAll{now.timeIntervalSince($0.2)>2 || $0.0 != raw}
                 readings.append((raw,n,now));if readings.count>5{readings.removeFirst()}
