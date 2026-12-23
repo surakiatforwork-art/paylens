@@ -12,8 +12,8 @@ android {
         applicationId = "com.paylens.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 11
+        versionName = "1.1.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -67,6 +67,7 @@ dependencies {
     implementation("androidx.camera:camera-view:$cameraxVersion")
 
     // Google ML Kit ultra-fast native QR code scanning
+    implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
 
     // PromptPay QR bitmap generation (offline, pure Java)

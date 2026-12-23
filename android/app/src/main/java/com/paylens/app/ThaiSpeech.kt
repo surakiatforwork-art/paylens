@@ -55,31 +55,6 @@ object ThaiSpeech {
         return out
     }
 
-    private fun tokenToResId(token: String): Int = when (token) {
-        "0" -> R.raw.th_0
-        "1" -> R.raw.th_1
-        "2" -> R.raw.th_2
-        "3" -> R.raw.th_3
-        "4" -> R.raw.th_4
-        "5" -> R.raw.th_5
-        "6" -> R.raw.th_6
-        "7" -> R.raw.th_7
-        "8" -> R.raw.th_8
-        "9" -> R.raw.th_9
-        "et" -> R.raw.th_et
-        "yi" -> R.raw.th_yi
-        "sip" -> R.raw.th_sip
-        "roi" -> R.raw.th_roi
-        "phan" -> R.raw.th_phan
-        "muen" -> R.raw.th_muen
-        "saen" -> R.raw.th_saen
-        "demo" -> R.raw.th_demo
-        "pay" -> R.raw.th_pay
-        "baht" -> R.raw.th_baht
-        "satang" -> R.raw.th_satang
-        else -> 0
-    }
-
     private fun playToneSequence(notes: List<Triple<Double, Double, Double>>) {
         val sampleRate = 44100
         val totalSec = notes.maxOf { it.second + it.third } + 0.04
@@ -134,6 +109,7 @@ object ThaiSpeech {
     }
 
     suspend fun announcePayment(context: Context, satang: Long, demo: Boolean) {
+        val speed = PaymentStore(context).speechSpeed()
         // 1. Coin chime SFX (B5 -> E6)
         withContext(Dispatchers.IO) {
             try {
@@ -147,37 +123,84 @@ object ThaiSpeech {
             }
         }
 
-        // 2. Play bundled Premwadee Thai voice clips sequentially
-        val tokens = amountToTokens(satang, demo)
-        for (token in tokens) {
-            val resId = tokenToResId(token)
-            if (resId == 0) continue
-            suspendCancellableCoroutine { cont ->
-                var mp: MediaPlayer? = null
-                try {
-                    mp = MediaPlayer.create(context, resId)
-                    if (mp == null) {
-                        if (cont.isActive) cont.resume(Unit)
-                        return@suspendCancellableCoroutine
-                    }
-                    mp.setOnCompletionListener { player ->
-                        player.release()
-                        if (cont.isActive) cont.resume(Unit)
-                    }
-                    mp.setOnErrorListener { player, _, _ ->
-                        player.release()
-                        if (cont.isActive) cont.resume(Unit)
-                        true
-                    }
-                    cont.invokeOnCancellation {
-                        try { mp.release() } catch (_: Exception) {}
-                    }
-                    mp.start()
-                } catch (_: Exception) {
-                    try { mp?.release() } catch (_: Exception) {}
+        val phrase = withContext(Dispatchers.IO) {
+            buildPhrase(context, amountToTokens(satang, demo))
+        }
+        if (phrase.size <= 44) return
+        suspendCancellableCoroutine<Unit> { cont ->
+            val player = MediaPlayer()
+            val finished = java.util.concurrent.atomic.AtomicBoolean()
+            fun finish() {
+                if (finished.compareAndSet(false, true)) {
+                    player.release()
                     if (cont.isActive) cont.resume(Unit)
                 }
             }
+            try {
+                player.setDataSource(PhraseSource(phrase))
+                player.setOnCompletionListener { finish() }
+                player.setOnErrorListener { _, _, _ -> finish(); true }
+                player.setOnPreparedListener {
+                    if (!finished.get()) {
+                        runCatching {
+                            it.playbackParams = android.media.PlaybackParams()
+                                .allowDefaults().setPitch(1f).setSpeed(speed)
+                        }
+                        runCatching { it.start() }.onFailure { finish() }
+                    }
+                }
+                player.prepareAsync()
+                cont.invokeOnCancellation {
+                    android.os.Handler(android.os.Looper.getMainLooper()).post { finish() }
+                }
+            } catch (_: Exception) {
+                finish()
+            }
+        }
+    }
+
+    // One mono PCM16 WAV in memory for the entire utterance. No player restart between words.
+    private fun buildPhrase(context: Context, tokens: List<String>): ByteArray {
+        val data = java.io.ByteArrayOutputStream()
+        for ((i, token) in tokens.withIndex()) {
+            context.assets.open("voice/th_$token.pcm").use { it.copyTo(data) }
+            val gapMs = when {
+                i == tokens.lastIndex -> 40
+                token == "demo" -> 90
+                token == "pay" -> 65
+                token == "baht" -> 35
+                else -> 0
+            }
+            if (gapMs > 0) data.write(ByteArray(48 * gapMs))
+        }
+        val size = data.size()
+        return java.nio.ByteBuffer.allocate(44 + size).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray())
+            putInt(36 + size)
+            put("WAVEfmt ".toByteArray())
+            putInt(16)
+            putShort(1)
+            putShort(1)
+            putInt(24000)
+            putInt(48000)
+            putShort(2)
+            putShort(16)
+            put("data".toByteArray())
+            putInt(size)
+            put(data.toByteArray())
+        }.array()
+    }
+
+    private class PhraseSource(private val data: ByteArray) : android.media.MediaDataSource() {
+        override fun getSize() = data.size.toLong()
+        override fun close() = Unit
+        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+            if (size == 0) return 0
+            if (position < 0 || position >= data.size) return -1
+            val start = position.toInt()
+            val count = minOf(size, data.size - start)
+            data.copyInto(buffer, offset, start, start + count)
+            return count
         }
     }
 }

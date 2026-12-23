@@ -434,7 +434,7 @@ private fun PayLensApp(store: PaymentStore) {
                                 letterSpacing = 1.4.sp
                             )
                             Text(
-                                "ชำระเงินและยื่นสลิป",
+                                "แสดงยอดและ QR บนสลิป",
                                 fontSize = 20.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color(0xFF20332E)
@@ -546,15 +546,22 @@ private fun PayLensApp(store: PaymentStore) {
                                         onToggleCamera = {
                                             val next = !useFrontCamera
                                             useFrontCamera = next
-                                            store.setUseFrontCamera(next)
                                         },
-                                        onScanCode = { code ->
-                                            runCatching { store.scanSlip(payment.id, code) }
+                                        onCameraReady = { front ->
+                                            useFrontCamera = front
+                                            store.setUseFrontCamera(front)
+                                        },
+                                        onScanCode = { code, observed ->
+                                            runCatching { store.scanSlip(payment.id, code, observed) }
                                         },
                                         onPaymentSuccess = { paid ->
                                             activePayment = null
                                             activeQrBitmap = null
-                                            successPayment = paid
+                                            android.widget.Toast.makeText(
+                                                context,
+                                                "บันทึกชำระแล้ว ${formatBaht(paid.amount)} บาท · ตรงกับภาพสลิป",
+                                                android.widget.Toast.LENGTH_SHORT
+                                            ).show()
                                             digits = ""
                                             refreshPayments()
                                             scope.launch {
@@ -978,6 +985,9 @@ private fun SettingsTab(
     onTestVoice: () -> Unit,
     onCheckUpdate: () -> Unit
 ) {
+    val settingsContext = androidx.compose.ui.platform.LocalContext.current
+    val voiceStore = remember(settingsContext) { PaymentStore(settingsContext) }
+    var voiceSpeed by remember { mutableStateOf(voiceStore.speechSpeed()) }
     var proxyInput by remember(proxy) { mutableStateOf(proxy) }
     var demoChecked by remember(demoMode) { mutableStateOf(demoMode) }
 
@@ -1039,6 +1049,27 @@ private fun SettingsTab(
                     Spacer(Modifier.width(8.dp))
                     Text("บันทึกการตั้งค่า", fontWeight = FontWeight.Bold)
                 }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("ความเร็วเสียงพูด", fontWeight = FontWeight.SemiBold)
+                    Text(java.lang.String.format(java.util.Locale.US, "%.2f×", voiceSpeed),
+                        color = PayGreen, fontWeight = FontWeight.Bold)
+                }
+                androidx.compose.material3.Slider(
+                    value = voiceSpeed,
+                    onValueChange = { speed ->
+                        val value = kotlin.math.round(speed * 20f) / 20f
+                        if (value != voiceSpeed) {
+                            voiceSpeed = value
+                            voiceStore.setSpeechSpeed(value)
+                        }
+                    },
+                    valueRange = .75f..2f,
+                    steps = 24,
+                    colors = androidx.compose.material3.SliderDefaults.colors(
+                        thumbColor = PayGreen, activeTrackColor = PayGreen
+                    )
+                )
+                Text("0.75× – 2× · บันทึกความเร็วอัตโนมัติ", color = PayMuted, fontSize = 12.sp)
                 OutlinedButton(
                     onClick = onTestVoice,
                     shape = RoundedCornerShape(12.dp),

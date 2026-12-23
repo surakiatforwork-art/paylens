@@ -45,7 +45,13 @@ class PaymentStore(context: Context) {
 
     fun isDemo(): Boolean = prefs.getBoolean(KEY_DEMO, true)
 
-    fun isUseFrontCamera(): Boolean = prefs.getBoolean(KEY_USE_FRONT, false)
+    fun speechSpeed() = prefs.getFloat("speech_speed", 1.25f).coerceIn(.75f, 2f)
+
+    fun setSpeechSpeed(speed: Float) {
+        prefs.edit().putFloat("speech_speed", speed.coerceIn(.75f, 2f)).apply()
+    }
+
+    fun isUseFrontCamera(): Boolean = prefs.getBoolean(KEY_USE_FRONT, true)
 
     fun setUseFrontCamera(front: Boolean) {
         prefs.edit().putBoolean(KEY_USE_FRONT, front).apply()
@@ -128,7 +134,7 @@ class PaymentStore(context: Context) {
         return updated
     }
 
-    fun scanSlip(id: String, rawPayload: String): PaymentRecord {
+    fun scanSlip(id: String, rawPayload: String, observedSatang: Long): PaymentRecord {
         val list = listPayments().toMutableList()
         val idx = list.indexOfFirst { it.id == id }
         require(idx >= 0) { "ไม่พบรายการ" }
@@ -137,14 +143,8 @@ class PaymentStore(context: Context) {
         check(!p.demo) { "กรุณาใช้ปุ่มจำลองในโหมดทดลอง" }
 
         val payload = rawPayload.trim()
-        if (
-            payload.length < 8 ||
-            payload.length > 128 ||
-            payload.startsWith("000201") ||
-            payload.startsWith("PAYLENS-DEMO:")
-        ) {
-            throw WrongQrException("ตรวจพบ QR รับเงิน กรุณายื่น QR บนสลิปโอนเงิน")
-        }
+        if (!SlipCheck.validQr(payload)) throw WrongQrException("กรุณาแสดง Mini QR บนสลิปโอนเงิน")
+        SlipCheck.requireMatch(p.amount, observedSatang)
 
         val ref = "scan:" + sha256Hex(payload)
         if (list.any { it.id != id && it.ref == ref }) {
