@@ -24,6 +24,7 @@ class PaymentStore(context: Context) {
         private const val KEY_PROXY = "proxy"
         private const val KEY_DEMO = "demo"
         private const val KEY_USE_FRONT = "use_front_camera"
+        private const val KEY_ACCOUNT_LAST4 = "account_last4"
         private const val KEY_PAYMENTS = "payments"
         private const val MAX_PAYMENTS = 100
     }
@@ -44,6 +45,17 @@ class PaymentStore(context: Context) {
     }
 
     fun isDemo(): Boolean = prefs.getBoolean(KEY_DEMO, true)
+
+    /** Last four digits of the merchant's receiving bank account, or null when the check is off. */
+    fun getAccountLast4(): String? = prefs.getString(KEY_ACCOUNT_LAST4, null)?.takeIf { it.length == 4 }
+
+    fun saveAccountLast4(input: String): String? {
+        val normalized = SlipAccount.normalizeExpected(input)
+        prefs.edit().apply {
+            if (normalized == null) remove(KEY_ACCOUNT_LAST4) else putString(KEY_ACCOUNT_LAST4, normalized)
+        }.apply()
+        return normalized
+    }
 
     fun speechSpeed() = prefs.getFloat("speech_speed", 1.25f).coerceIn(.75f, 2f)
 
@@ -134,7 +146,7 @@ class PaymentStore(context: Context) {
         return updated
     }
 
-    fun scanSlip(id: String, rawPayload: String, observedSatang: Long): PaymentRecord {
+    fun scanSlip(id: String, rawPayload: String, observedSatang: Long, observedLast4: String? = null): PaymentRecord {
         val list = listPayments().toMutableList()
         val idx = list.indexOfFirst { it.id == id }
         require(idx >= 0) { "ไม่พบรายการ" }
@@ -145,6 +157,7 @@ class PaymentStore(context: Context) {
         val payload = rawPayload.trim()
         if (!SlipCheck.validQr(payload)) throw WrongQrException("กรุณาแสดง Mini QR บนสลิปโอนเงิน")
         SlipCheck.requireMatch(p.amount, observedSatang)
+        SlipCheck.requireAccount(getAccountLast4(), observedLast4)
 
         val ref = "scan:" + sha256Hex(payload)
         if (list.any { it.id != id && it.ref == ref }) {

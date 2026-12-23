@@ -103,6 +103,32 @@ internal object SlipLayout {
     private fun Rect.toBoxI() = BoxI(left, top, right, bottom)
     private fun BoxI.toRect() = Rect(left, top, right, bottom)
 
+    /** Reads the receiving account's four visible digits from the same OCR text used for the amount. */
+    fun readAccount(
+        text: Text,
+        width: Int,
+        roiOffsetX: Int = 0,
+        roiOffsetY: Int = 0,
+        scale: Int = 1,
+        cropWidth: Int = width - roiOffsetX
+    ): String? {
+        fun original(b: Rect) = Rect(
+            b.left / scale + roiOffsetX,
+            b.top / scale + roiOffsetY,
+            (b.right + scale - 1) / scale + roiOffsetX,
+            (b.bottom + scale - 1) / scale + roiOffsetY
+        )
+        val spans = text.textBlocks.flatMap { it.lines }.mapNotNull { line ->
+            val rawLineBox = line.boundingBox ?: return@mapNotNull null
+            val words = line.elements.mapNotNull { el ->
+                val rawElBox = el.boundingBox ?: return@mapNotNull null
+                OcrWordSpan(el.text, original(rawElBox).toBoxI(), rawElBox.toBoxI(), el.confidence)
+            }
+            OcrLineSpan(line.text, original(rawLineBox).toBoxI(), rawLineBox.toBoxI(), words)
+        }
+        return SlipAccount.receiverLast4(spans, width, cropWidth * scale)
+    }
+
     fun read(
         raw: String,
         text: Text,

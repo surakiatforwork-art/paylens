@@ -59,24 +59,36 @@ internal object SlipCheck {
             throw AmountMismatch("ยอดไม่ตรง · สลิป " + display(observed) + " บาท ต้องชำระ " + display(expected) + " บาท")
         }
     }
+
+    /** Skips the check when the merchant has not configured a last-4. Otherwise the slip must show a matching one. */
+    fun requireAccount(expected: String?, observed: String?) {
+        if (expected == null) return
+        if (observed == null) throw AccountMismatch("ไม่พบเลขท้ายบัญชีผู้รับบนสลิป")
+        if (observed != expected) {
+            throw AccountMismatch("บัญชีผู้รับไม่ตรง · สลิปลงท้าย " + observed + " ต้องเป็น " + expected)
+        }
+    }
 }
 
-internal class AmountMismatch(message: String) : Exception(message)
+internal open class AmountMismatch(message: String) : Exception(message)
+internal class AccountMismatch(message: String) : AmountMismatch(message)
 
 /** Sliding-window temporal consensus (at least two matching readings and 60% of the last five valid readings / 2s). */
 internal class SlipFrames {
-    private data class Reading(val qr: String, val amount: Long, val time: Long)
+    private data class Reading(val qr: String, val amount: Long, val account: String, val time: Long)
     private val window = ArrayDeque<Reading>(5)
 
-    fun accept(qr: String, amount: Long?, now: Long): Boolean {
+    fun accept(qr: String, amount: Long?, now: Long, account: String? = null, requireAccount: Boolean = false): Boolean {
         while (window.isNotEmpty() && now - window.first().time > 2000L) {
             window.removeFirst()
         }
         if (qr.isBlank() || amount == null) return false
+        if (requireAccount && account == null) return false
+        val acct = account.orEmpty()
         if (window.lastOrNull()?.qr != qr) window.clear()
         if (window.size >= 5) window.removeFirst()
-        window.addLast(Reading(qr, amount, now))
-        val matches = window.count { it.amount == amount }
+        window.addLast(Reading(qr, amount, acct, now))
+        val matches = window.count { it.amount == amount && it.account == acct }
         return matches >= 2 && matches * 5 >= window.size * 3
     }
 }

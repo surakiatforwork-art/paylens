@@ -98,6 +98,15 @@ import kotlin.math.min
 
 enum class ScanBoxState { IDLE, VALID, WARN, ERROR }
 
+/** One analyzed frame: light hint, vote-confirmed amount, raw amount, vote-confirmed last-4, raw last-4. */
+internal data class ScanReadings(
+    val light: Int?,
+    val observed: Long?,
+    val candidate: Long?,
+    val observedAccount: String?,
+    val candidateAccount: String?
+)
+
 data class TrackedQrBox(
     val rect: RectF,
     val state: ScanBoxState,
@@ -199,7 +208,8 @@ fun CameraScannerPanel(
     useFrontCamera: Boolean,
     onToggleCamera: () -> Unit,
     onCameraReady: (Boolean) -> Unit,
-    onScanCode: (String, Long) -> Result<PaymentRecord>,
+    onScanCode: (String, Long, String?) -> Result<PaymentRecord>,
+    requireAccount: Boolean,
     onPaymentSuccess: (PaymentRecord) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -391,6 +401,7 @@ fun CameraScannerPanel(
                             return@setAnalyzer
                         }
                         var target: android.graphics.Rect? = null
+                        var accountLast4: String? = null
                         var slipTurn = 0
                         var scene: IntArray? = null
                         var finderBox: android.graphics.Rect? = null
@@ -474,7 +485,16 @@ fun CameraScannerPanel(
                                                     textReader.process(InputImage.fromBitmap(enlarged ?: bmp, 0)))
                                                 val value = SlipLayout.read(rawQr, txt, rect, pts, pose.width,
                                                     roi.left, roi.top, factor, roi.width(), ::locate)
-                                                if (value != null) return value
+                                                if (value != null) {
+                                                    if (requireAccount) {
+                                                        // The amount crop rarely contains the account line; read it from the whole frame.
+                                                        accountLast4 = SlipLayout.readAccount(txt, pose.width,
+                                                            roi.left, roi.top, factor, roi.width())
+                                                            ?: SlipLayout.readAccount(com.google.android.gms.tasks.Tasks.await(textReader.process(
+                                                                if (turn == 0) inputImage else InputImage.fromMediaImage(mediaImage, degrees))), pose.width)
+                                                    }
+                                                    return value
+                                                }
                                             } finally {
                                                 enlarged?.recycle()
                                                 bmp.recycle()
@@ -483,7 +503,9 @@ fun CameraScannerPanel(
                                         if (turn != first && bmp != null) return null
                                         val full = if (turn == 0) inputImage else InputImage.fromMediaImage(mediaImage, degrees)
                                         val txt = com.google.android.gms.tasks.Tasks.await(textReader.process(full))
-                                        return SlipLayout.read(rawQr, txt, rect, pts, pose.width, onAmount = ::locate)
+                                        val amountValue = SlipLayout.read(rawQr, txt, rect, pts, pose.width, onAmount = ::locate)
+                                        if (amountValue != null && requireAccount) accountLast4 = SlipLayout.readAccount(txt, pose.width)
+                                        return amountValue
                                     }
                                     val primary = readTurn(first)
                                     if (primary != null) {
@@ -495,12 +517,14 @@ fun CameraScannerPanel(
                                     }
                                 }.getOrNull()
                             } else null
-                            val stableAmount = votes.accept(rawQr.orEmpty(), amount, android.os.SystemClock.elapsedRealtime())
+                            val stableAmount = votes.accept(rawQr.orEmpty(), amount, android.os.SystemClock.elapsedRealtime(),
+                                accountLast4, requireAccount)
                             val evidence = if (stableAmount) amount else null
                             val lightReading = if (missed && backup == null) (fallback.light ?: nativeMetrics?.second) else null
-                            Triple(codes, backup, Triple(lightReading, evidence, amount))
+                            Triple(codes, backup, ScanReadings(lightReading, evidence, amount,
+                                accountLast4.takeIf { stableAmount }, accountLast4))
                         }.addOnSuccessListener { (barcodes, backup, readings) ->
-                                val (light, observed, candidate) = readings
+                                val (light, observed, candidate, observedAccount, candidateAccount) = readings
                                 if (token != generation || isResolved) return@addOnSuccessListener
                                 amountBox = target?.let {
                                     mapBoundingBoxToView(it, imgW, imgH, rotation, previewView.width,
@@ -625,13 +649,15 @@ fun CameraScannerPanel(
                                         feedbackState = ScanBoxState.WARN
                                         feedbackText = when {
                                             barcodes.count { !it.rawValue.isNullOrBlank() } > 1 -> "แสดงสลิปครั้งละใบ"
+                                            candidate != null && requireAccount && candidateAccount == null ->
+                                                "ให้เห็นเลขท้ายบัญชีผู้รับ 4 หลักบนสลิป"
                                             candidate != null -> "กำลังเทียบยอด · ถือสลิปให้นิ่ง"
                                             else -> "ให้เห็นยอดครบทุกหลักและ QR ในภาพเดียว"
                                         }
                                         trackedBox = TrackedQrBox(mapped, feedbackState, "ตรวจยอด")
                                         return@addOnSuccessListener
                                     }
-                                    onScanCode(raw, observed ?: 0L).onSuccess { paid ->
+                                    onScanCode(raw, observed ?: 0L, observedAccount).onSuccess { paid ->
                                         isResolved = true
                                         onPaymentSuccess(paid)
                                         trackedBox = null
@@ -641,7 +667,7 @@ fun CameraScannerPanel(
                                         lastRejectedAt = now
                                         val isDup = err is DuplicateSlipException
                                         val state = if (isDup || err is AmountMismatch) ScanBoxState.ERROR else ScanBoxState.WARN
-                                        val msg = if (isDup) "สลิปซ้ำ!" else if (err is AmountMismatch) "ยอดไม่ตรง" else "ไม่ใช่สลิปโอนเงิน"
+                                        val msg = if (isDup) "สลิปซ้ำ!" else if (err is AccountMismatch) "บัญชีไม่ตรง" else if (err is AmountMismatch) "ยอดไม่ตรง" else "ไม่ใช่สลิปโอนเงิน"
                                         feedbackState = state
                                         feedbackText = err.message ?: msg
                                         if (err is AmountMismatch) mismatched[raw.trim()] = feedbackText

@@ -162,6 +162,7 @@ private fun PayLensApp(store: PaymentStore) {
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var proxy by remember { mutableStateOf(store.getProxy() ?: "") }
+    var accountLast4 by remember { mutableStateOf(store.getAccountLast4() ?: "") }
     var demoMode by remember { mutableStateOf(store.isDemo()) }
     var useFrontCamera by remember { mutableStateOf(store.isUseFrontCamera()) }
     var payments by remember { mutableStateOf(store.listPayments()) }
@@ -366,12 +367,14 @@ private fun PayLensApp(store: PaymentStore) {
                 2 -> SettingsTab(
                     proxy = proxy,
                     demoMode = demoMode,
+                    accountLast4 = accountLast4,
                     updateStatusText = updateStatusText,
                     checkingUpdate = checkingUpdate,
                     downloadProgress = downloadProgress,
-                    onSave = { newProxy, newDemo ->
+                    onSave = { newProxy, newDemo, newLast4 ->
                         try {
                             val saved = store.saveSettings(newProxy, newDemo)
+                            accountLast4 = store.saveAccountLast4(newLast4) ?: ""
                             proxy = saved
                             demoMode = newDemo
                             showToast("บันทึกการตั้งค่าแล้ว")
@@ -532,6 +535,7 @@ private fun PayLensApp(store: PaymentStore) {
                                 } else {
                                     CameraScannerPanel(
                                         isDemo = payment.demo,
+                                        requireAccount = accountLast4.isNotBlank(),
                                         useFrontCamera = useFrontCamera,
                                         onToggleCamera = {
                                             val next = !useFrontCamera
@@ -541,8 +545,8 @@ private fun PayLensApp(store: PaymentStore) {
                                             useFrontCamera = front
                                             store.setUseFrontCamera(front)
                                         },
-                                        onScanCode = { code, observed ->
-                                            runCatching { store.scanSlip(payment.id, code, observed) }
+                                        onScanCode = { code, observed, observedAccount ->
+                                            runCatching { store.scanSlip(payment.id, code, observed, observedAccount) }
                                         },
                                         onPaymentSuccess = { paid ->
                                             activePayment = null
@@ -994,10 +998,11 @@ private fun PaymentRowCard(p: PaymentRecord, onResume: () -> Unit, onCancel: () 
 private fun SettingsTab(
     proxy: String,
     demoMode: Boolean,
+    accountLast4: String,
     updateStatusText: String,
     checkingUpdate: Boolean,
     downloadProgress: Int,
-    onSave: (String, Boolean) -> Unit,
+    onSave: (String, Boolean, String) -> Unit,
     onTestVoice: () -> Unit,
     onCheckUpdate: () -> Unit
 ) {
@@ -1005,6 +1010,7 @@ private fun SettingsTab(
     val voiceStore = remember(settingsContext) { PaymentStore(settingsContext) }
     var voiceSpeed by remember { mutableStateOf(voiceStore.speechSpeed()) }
     var proxyInput by remember(proxy) { mutableStateOf(proxy) }
+    var last4Input by remember(accountLast4) { mutableStateOf(accountLast4) }
     var demoChecked by remember(demoMode) { mutableStateOf(demoMode) }
 
     Column(
@@ -1035,6 +1041,16 @@ private fun SettingsTab(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                     modifier = Modifier.fillMaxWidth()
                 )
+                OutlinedTextField(
+                    value = last4Input,
+                    onValueChange = { last4Input = it.filter(Char::isDigit).take(4) },
+                    label = { Text("เลขท้ายบัญชีรับเงิน 4 หลัก") },
+                    placeholder = { Text("เช่น 7399") },
+                    supportingText = { Text("ตรวจเลขบัญชีผู้รับบนสลิปด้วย · เว้นว่าง = ไม่ตรวจ") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1055,7 +1071,7 @@ private fun SettingsTab(
                     )
                 }
                 Button(
-                    onClick = { onSave(proxyInput, demoChecked) },
+                    onClick = { onSave(proxyInput, demoChecked, last4Input) },
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
