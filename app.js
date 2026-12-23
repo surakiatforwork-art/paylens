@@ -1,5 +1,6 @@
 import { makeQR } from './qr.js';
 import { createStore } from './store.js';
+import { amountToThaiTokens } from './thai-speech.js';
 
 const paths = {
   lens: '<path d="M4 8V5a1 1 0 0 1 1-1h3m8 0h3a1 1 0 0 1 1 1v3m0 8v3a1 1 0 0 1-1 1h-3m-8 0H5a1 1 0 0 1-1-1v-3"/><circle cx="12" cy="12" r="4"/>',
@@ -211,107 +212,94 @@ function amountToThaiSpeech(satang, demoMode) {
   return `${prefix}ชำระเงิน ${baht} บาท ${rem} สตางค์`;
 }
 
-let cachedVoices = [];
+const clipCache = new Map();
+const clipPromises = new Map();
 
-function refreshVoices() {
-  if (!('speechSynthesis' in window)) return [];
-  cachedVoices = speechSynthesis.getVoices() || [];
-  updateVoiceStatus();
-  return cachedVoices;
+function trimSilence(buffer, threshold = 0.012) {
+  const ch = buffer.getChannelData(0);
+  const len = ch.length;
+  let start = 0;
+  let end = len - 1;
+  while (start < len && Math.abs(ch[start]) < threshold) start++;
+  while (end > start && Math.abs(ch[end]) < threshold) end--;
+  // Keep a tiny natural cushion around the speech
+  const padStart = Math.min(start, Math.floor(buffer.sampleRate * 0.015));
+  const padEnd = Math.min(len - 1 - end, Math.floor(buffer.sampleRate * 0.04));
+  const s = Math.max(0, start - padStart);
+  const e = Math.min(len, end + padEnd + 1);
+  return { offset: s / buffer.sampleRate, duration: Math.max(0.05, (e - s) / buffer.sampleRate) };
 }
 
-function findThaiVoice(voices = cachedVoices) {
-  if (!voices.length && 'speechSynthesis' in window) {
-    voices = speechSynthesis.getVoices() || [];
+async function loadClip(token, ctx) {
+  if (clipCache.has(token)) return clipCache.get(token);
+  if (clipPromises.has(token)) return clipPromises.get(token);
+  const p = (async () => {
+    const res = await fetch(`./audio/th/${token}.mp3`);
+    if (!res.ok) throw Error(`Missing audio clip: ${token}`);
+    const data = await res.arrayBuffer();
+    const buffer = await ctx.decodeAudioData(data);
+    const clip = { buffer, ...trimSilence(buffer) };
+    clipCache.set(token, clip);
+    return clip;
+  })();
+  clipPromises.set(token, p);
+  try {
+    return await p;
+  } catch (err) {
+    clipPromises.delete(token);
+    throw err;
   }
-  const norm = s => String(s || '').toLowerCase().replaceAll('_', '-');
-  const thaiVoices = voices.filter(v => {
-    const lang = norm(v.lang);
-    const name = norm(v.name);
-    return (
-      lang === 'th-th' ||
-      lang.startsWith('th-') ||
-      lang === 'th' ||
-      /thai|ไทย|premwadee|niwat|kanya|narisa|pattara|achara/.test(name)
-    );
-  });
-  if (!thaiVoices.length) return null;
-  return (
-    thaiVoices.find(v => norm(v.name).includes('natural')) ||
-    thaiVoices.find(v => norm(v.lang) === 'th-th' && v.localService) ||
-    thaiVoices.find(v => norm(v.lang) === 'th-th') ||
-    thaiVoices[0]
-  );
 }
 
-function waitForVoices(timeoutMs = 1200) {
-  if (!('speechSynthesis' in window)) return Promise.resolve([]);
-  const existing = speechSynthesis.getVoices() || [];
-  if (existing.length) {
-    cachedVoices = existing;
-    updateVoiceStatus();
-    return Promise.resolve(existing);
+async function playThaiClips(tokens, ctx) {
+  const clips = await Promise.all(tokens.map(t => loadClip(t, ctx)));
+  let when = ctx.currentTime + 0.02;
+  for (const clip of clips) {
+    const src = ctx.createBufferSource();
+    src.buffer = clip.buffer;
+    src.connect(ctx.destination);
+    src.start(when, clip.offset, clip.duration);
+    when += clip.duration + 0.015;
   }
-  return new Promise(resolve => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      speechSynthesis.removeEventListener('voiceschanged', finish);
-      cachedVoices = speechSynthesis.getVoices() || [];
-      updateVoiceStatus();
-      resolve(cachedVoices);
-    };
-    speechSynthesis.addEventListener('voiceschanged', finish);
-    setTimeout(finish, timeoutMs);
-  });
 }
 
 function updateVoiceStatus() {
   const el = $('voiceStatus');
   if (!el) return;
-  if (!('speechSynthesis' in window)) {
-    el.textContent = 'เบราว์เซอร์นี้ไม่รองรับเสียงพูด (Speech Synthesis)';
-    return;
-  }
-  const voice = findThaiVoice();
-  el.textContent = voice
-    ? `เสียงภาษาไทยที่พร้อมใช้: ${voice.name} (${voice.lang})`
-    : 'ไม่พบเสียงภาษาไทยในเบราว์เซอร์นี้ — แนะนำใช้ Microsoft Edge หรือติดตั้งชุดภาษาไทย (Thai) ในการตั้งค่าอุปกรณ์';
+  el.textContent = 'เสียงภาษาไทยพร้อมใช้งาน (Premwadee Neural ในตัวแอป)';
 }
 
-if ('speechSynthesis' in window) {
-  refreshVoices();
-  speechSynthesis.addEventListener('voiceschanged', refreshVoices);
+function fallbackSpeech(satang, demoMode) {
+  if (!('speechSynthesis' in window)) return;
+  try {
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(amountToThaiSpeech(satang, demoMode));
+    u.lang = 'th-TH';
+    speechSynthesis.speak(u);
+  } catch {
+    // Ignore speech synthesis errors on unsupported devices
+  }
 }
 
 async function announcePayment(p) {
-  const voicesPromise = waitForVoices(1000);
+  const ctx = unlockAudio();
+  const tokens = amountToThaiTokens(p.amount, p.demo);
+  // Preload clips in parallel while coin SFX plays
+  const clipsReady = ctx ? Promise.all(tokens.map(t => loadClip(t, ctx))).catch(() => null) : Promise.resolve(null);
   await playCoinSound();
-  if (!('speechSynthesis' in window)) return;
+  if (!ctx) {
+    fallbackSpeech(p.amount, p.demo);
+    return;
+  }
+  const clips = await clipsReady;
+  if (!clips) {
+    fallbackSpeech(p.amount, p.demo);
+    return;
+  }
   try {
-    const voices = await voicesPromise;
-    const thVoice = findThaiVoice(voices);
-    const text = amountToThaiSpeech(p.amount, p.demo);
-    speechSynthesis.cancel();
-    setTimeout(() => {
-      try {
-        speechSynthesis.resume();
-        const u = new SpeechSynthesisUtterance(text);
-        u.lang = thVoice?.lang || 'th-TH';
-        if (thVoice) u.voice = thVoice;
-        u.rate = 0.98;
-        u.pitch = 1;
-        speechSynthesis.speak(u);
-        if (!thVoice) {
-          toast('ไม่พบเสียงภาษาไทยในอุปกรณ์นี้ แนะนำใช้ Microsoft Edge หรือติดตั้งเสียงภาษาไทย');
-        }
-      } catch {
-        // Ignore speech synthesis errors on unsupported devices
-      }
-    }, 30);
+    await playThaiClips(tokens, ctx);
   } catch {
-    // Ignore speech synthesis errors on unsupported devices
+    fallbackSpeech(p.amount, p.demo);
   }
 }
 
