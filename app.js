@@ -211,16 +211,105 @@ function amountToThaiSpeech(satang, demoMode) {
   return `${prefix}ชำระเงิน ${baht} บาท ${rem} สตางค์`;
 }
 
+let cachedVoices = [];
+
+function refreshVoices() {
+  if (!('speechSynthesis' in window)) return [];
+  cachedVoices = speechSynthesis.getVoices() || [];
+  updateVoiceStatus();
+  return cachedVoices;
+}
+
+function findThaiVoice(voices = cachedVoices) {
+  if (!voices.length && 'speechSynthesis' in window) {
+    voices = speechSynthesis.getVoices() || [];
+  }
+  const norm = s => String(s || '').toLowerCase().replaceAll('_', '-');
+  const thaiVoices = voices.filter(v => {
+    const lang = norm(v.lang);
+    const name = norm(v.name);
+    return (
+      lang === 'th-th' ||
+      lang.startsWith('th-') ||
+      lang === 'th' ||
+      /thai|ไทย|premwadee|niwat|kanya|narisa|pattara|achara/.test(name)
+    );
+  });
+  if (!thaiVoices.length) return null;
+  return (
+    thaiVoices.find(v => norm(v.name).includes('natural')) ||
+    thaiVoices.find(v => norm(v.lang) === 'th-th' && v.localService) ||
+    thaiVoices.find(v => norm(v.lang) === 'th-th') ||
+    thaiVoices[0]
+  );
+}
+
+function waitForVoices(timeoutMs = 1200) {
+  if (!('speechSynthesis' in window)) return Promise.resolve([]);
+  const existing = speechSynthesis.getVoices() || [];
+  if (existing.length) {
+    cachedVoices = existing;
+    updateVoiceStatus();
+    return Promise.resolve(existing);
+  }
+  return new Promise(resolve => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      speechSynthesis.removeEventListener('voiceschanged', finish);
+      cachedVoices = speechSynthesis.getVoices() || [];
+      updateVoiceStatus();
+      resolve(cachedVoices);
+    };
+    speechSynthesis.addEventListener('voiceschanged', finish);
+    setTimeout(finish, timeoutMs);
+  });
+}
+
+function updateVoiceStatus() {
+  const el = $('voiceStatus');
+  if (!el) return;
+  if (!('speechSynthesis' in window)) {
+    el.textContent = 'เบราว์เซอร์นี้ไม่รองรับเสียงพูด (Speech Synthesis)';
+    return;
+  }
+  const voice = findThaiVoice();
+  el.textContent = voice
+    ? `เสียงภาษาไทยที่พร้อมใช้: ${voice.name} (${voice.lang})`
+    : 'ไม่พบเสียงภาษาไทยในเบราว์เซอร์นี้ — แนะนำใช้ Microsoft Edge หรือติดตั้งชุดภาษาไทย (Thai) ในการตั้งค่าอุปกรณ์';
+}
+
+if ('speechSynthesis' in window) {
+  refreshVoices();
+  speechSynthesis.addEventListener('voiceschanged', refreshVoices);
+}
+
 async function announcePayment(p) {
+  const voicesPromise = waitForVoices(1000);
   await playCoinSound();
   if (!('speechSynthesis' in window)) return;
   try {
+    const voices = await voicesPromise;
+    const thVoice = findThaiVoice(voices);
+    const text = amountToThaiSpeech(p.amount, p.demo);
     speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(amountToThaiSpeech(p.amount, p.demo));
-    u.lang = 'th-TH';
-    const thVoice = speechSynthesis.getVoices().find(v => v.lang?.toLowerCase().startsWith('th'));
-    if (thVoice) u.voice = thVoice;
-    speechSynthesis.speak(u);
+    setTimeout(() => {
+      try {
+        speechSynthesis.resume();
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = thVoice?.lang || 'th-TH';
+        if (thVoice) u.voice = thVoice;
+        u.rate = 0.98;
+        u.pitch = 1;
+        speechSynthesis.speak(u);
+        if (!thVoice) {
+          toast('ไม่พบเสียงภาษาไทยในอุปกรณ์นี้ แนะนำใช้ Microsoft Edge หรือติดตั้งเสียงภาษาไทย');
+        }
+      } catch {
+        // Ignore speech synthesis errors on unsupported devices
+      }
+    }, 30);
   } catch {
     // Ignore speech synthesis errors on unsupported devices
   }
@@ -384,6 +473,10 @@ function closePayment() {
 
 $('closeModal').addEventListener('click', closePayment);
 $('done').addEventListener('click', closePayment);
+$('testVoice').addEventListener('click', () => {
+  unlockAudio();
+  announcePayment({ amount: 2500, demo: false });
+});
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && !$('paymentModal').hidden) closePayment();
 });
@@ -391,3 +484,4 @@ document.addEventListener('keydown', e => {
 showAmount();
 fillSettings();
 loadHistory();
+updateVoiceStatus();

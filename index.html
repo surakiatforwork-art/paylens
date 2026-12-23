@@ -60,9 +60,11 @@
         <form id="settingsForm" class="card settingsform">
           <h2>พร้อมเพย์รับเงิน</h2>
           <label>หมายเลขพร้อมเพย์<input name="proxy" type="tel" inputmode="numeric" required maxlength="24" placeholder="เบอร์มือถือ / เลข 13 หรือ 15 หลัก" autocomplete="off"></label>
-          <div class="formhint">หลังสแกนสลิป ร้านค้าต้องตรวจยอดเข้าบัญชีในแอปธนาคารก่อนกดยืนยัน</div>
+          <div class="formhint">หลังสแกนสลิป ระบบจะเล่นเสียงเหรียญและอ่านยอดเงินเป็นภาษาไทย</div>
           <label class="checklabel"><input type="checkbox" id="demoToggle" checked> ใช้โหมดทดลอง</label>
           <button class="primary" type="submit"><span data-icon="check"></span> บันทึกการตั้งค่า</button>
+          <div class="formhint" id="voiceStatus">กำลังตรวจสอบเสียงภาษาไทย…</div>
+          <button class="secondary" type="button" id="testVoice">ทดสอบเสียงเหรียญและเสียงพูด</button>
         </form>
       </section>
     </div>
