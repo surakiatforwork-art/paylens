@@ -342,11 +342,71 @@ $('create').addEventListener('click', createPayment);
 
 const canvas = document.createElement('canvas');
 const ctx = canvas.getContext('2d', { willReadFrequently: true });
+const ZOOM_STEPS = [1, 1.5, 2];
 let facingMode = 'user';
+let zoomIndex = 0;
 let activeTrack = null;
+let hasAutofocus = false;
+let hasHardwareZoom = false;
 let barcodeDetector = null;
 let detectorChecked = false;
 let decoding = false;
+let lastRejectAt = 0;
+let feedbackTimer;
+
+function playErrorSound() {
+  const audio = unlockAudio();
+  if (!audio) return;
+  try {
+    const now = audio.currentTime;
+    const tone = (freq, start, dur) => {
+      const osc = audio.createOscillator();
+      const gain = audio.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(0.18, start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+      osc.connect(gain);
+      gain.connect(audio.destination);
+      osc.start(start);
+      osc.stop(start + dur + 0.02);
+    };
+    tone(300, now, 0.12);
+    tone(210, now + 0.13, 0.18);
+  } catch {
+    // Ignore audio errors
+  }
+}
+
+function defaultSearchHint() {
+  if (current?.demo) return 'โหมดทดลอง · กดปุ่มจำลองด้านล่าง';
+  return hasAutofocus
+    ? 'กำลังหา QR บนสลิป… (แตะจอเพื่อโฟกัส)'
+    : 'กำลังหา QR… ถือห่าง ~25 ซม. (กล้องโฟกัสคงที่)';
+}
+
+function setScanFeedback(type, message, autoResetMs = 0) {
+  const vf = $('viewfinder');
+  const fb = $('scanFeedback');
+  clearTimeout(feedbackTimer);
+  vf.classList.remove('detected', 'warn', 'error');
+  if (type === 'ok') vf.classList.add('detected');
+  else if (type === 'warn') vf.classList.add('warn');
+  else if (type === 'error') vf.classList.add('error');
+  if (fb) {
+    fb.className = 'scanfeedback' + (type && type !== 'idle' ? ' ' + type : '');
+    fb.textContent = message;
+    fb.hidden = false;
+  }
+  if (autoResetMs > 0) {
+    feedbackTimer = setTimeout(() => {
+      if (stream && !busy) {
+        setScanFeedback('idle', defaultSearchHint());
+      }
+    }, autoResetMs);
+  }
+}
 
 async function getBarcodeDetector() {
   if (detectorChecked) return barcodeDetector;
@@ -363,8 +423,25 @@ async function getBarcodeDetector() {
   return barcodeDetector;
 }
 
+async function applyZoom(level) {
+  const btn = $('zoomCamera');
+  if (btn) btn.textContent = `ซูม ${level}x`;
+  if (activeTrack && hasHardwareZoom) {
+    try {
+      const caps = activeTrack.getCapabilities();
+      const clamped = Math.min(caps.zoom.max, Math.max(caps.zoom.min, level));
+      await activeTrack.applyConstraints({ advanced: [{ zoom: clamped }] });
+      $('video').style.setProperty('--zoom', '1');
+      return;
+    } catch {
+      // Fallback to software zoom
+    }
+  }
+  $('video').style.setProperty('--zoom', String(level));
+}
+
 async function applyFastFocus(track, point = null) {
-  if (!track || typeof track.getCapabilities !== 'function') return;
+  if (!track || typeof track.getCapabilities !== 'function') return false;
   try {
     const caps = track.getCapabilities();
     const advanced = {};
@@ -380,16 +457,16 @@ async function applyFastFocus(track, point = null) {
     if (point && caps.pointsOfInterest) {
       advanced.pointsOfInterest = [point];
     }
-    if (Object.keys(advanced).length) {
-      await track.applyConstraints({ advanced: [advanced] });
-    }
+    if (!Object.keys(advanced).length) return false;
+    await track.applyConstraints({ advanced: [advanced] });
     if (point && Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
       setTimeout(() => {
         track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
       }, 650);
     }
+    return true;
   } catch {
-    // Ignore unsupported camera constraints
+    return false;
   }
 }
 
@@ -400,38 +477,48 @@ function showFocusRing(x, y) {
   ring.style.top = `${y}px`;
   ring.hidden = false;
   ring.style.animation = 'none';
-  // Force reflow to restart animation cleanly
   void ring.offsetWidth;
   ring.style.animation = '';
 }
 
 function stopCamera() {
   cancelAnimationFrame(raf);
+  clearTimeout(feedbackTimer);
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null;
   activeTrack = null;
+  hasAutofocus = false;
+  hasHardwareZoom = false;
   decoding = false;
   $('video').srcObject = null;
-  $('viewfinder').classList.remove('detected');
+  $('video').style.setProperty('--zoom', '1');
+  $('viewfinder').classList.remove('detected', 'warn', 'error');
+  const fb = $('scanFeedback');
+  if (fb) fb.hidden = true;
 }
 
-function decodeWithJsQR(v, fullFrame, attemptInvert) {
+function drawCropToCanvas(v, fullFrame) {
   const vw = v.videoWidth;
   const vh = v.videoHeight;
+  const swZoom = hasHardwareZoom ? 1 : ZOOM_STEPS[zoomIndex];
   let sx = 0, sy = 0, sw = vw, sh = vh;
-  if (!fullFrame) {
-    // Center ROI matches the visible reticle for 3-4x faster decoding
-    const side = Math.min(vw, vh) * 0.76;
-    sw = side;
-    sh = side;
-    sx = (vw - side) / 2;
-    sy = (vh - side) / 2;
+  if (!fullFrame || swZoom > 1) {
+    const cropFactor = fullFrame ? (1 / swZoom) : (0.72 / swZoom);
+    const side = Math.min(vw, vh) * Math.min(1, cropFactor);
+    sw = fullFrame ? vw / swZoom : side;
+    sh = fullFrame ? vh / swZoom : side;
+    sx = (vw - sw) / 2;
+    sy = (vh - sh) / 2;
   }
-  const maxDim = fullFrame ? 720 : 540;
+  const maxDim = fullFrame ? 960 : 840;
   const scale = Math.min(1, maxDim / Math.max(sw, sh));
   canvas.width = Math.max(1, Math.round(sw * scale));
   canvas.height = Math.max(1, Math.round(sh * scale));
   ctx.drawImage(v, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+}
+
+function decodeWithJsQR(v, fullFrame, attemptInvert) {
+  drawCropToCanvas(v, fullFrame);
   const d = ctx.getImageData(0, 0, canvas.width, canvas.height);
   return globalThis.jsQR(d.data, d.width, d.height, {
     inversionAttempts: attemptInvert ? 'attemptBoth' : 'dontInvert'
@@ -445,18 +532,13 @@ async function startCamera() {
   $('cameraPlaceholder').hidden = false;
   $('cameraPlaceholder').textContent = 'กำลังเปิดกล้อง';
   const detector = await getBarcodeDetector();
-  const badge = $('cameraBadge');
-  if (badge) {
-    badge.textContent = detector ? 'Fast Auto' : 'Fast ROI';
-    badge.hidden = false;
-  }
   try {
     if (!navigator.mediaDevices?.getUserMedia) throw Error('ต้องใช้ HTTPS หรือ localhost');
     const s = await navigator.mediaDevices.getUserMedia({
       video: {
         facingMode: { ideal: facingMode },
-        width: { ideal: 1280 },
-        height: { ideal: 720 }
+        width: { ideal: 1920 },
+        height: { ideal: 1080 }
       },
       audio: false
     });
@@ -466,10 +548,34 @@ async function startCamera() {
     }
     stream = s;
     activeTrack = s.getVideoTracks()[0] || null;
-    applyFastFocus(activeTrack);
+    const caps = activeTrack && typeof activeTrack.getCapabilities === 'function'
+      ? activeTrack.getCapabilities()
+      : {};
+    hasAutofocus = Array.isArray(caps.focusMode) &&
+      caps.focusMode.some(m => m === 'continuous' || m === 'single-shot' || m === 'auto');
+    hasHardwareZoom = Boolean(caps.zoom && caps.zoom.max > caps.zoom.min);
+
+    if (hasAutofocus) await applyFastFocus(activeTrack);
+    await applyZoom(ZOOM_STEPS[zoomIndex]);
+
+    const badge = $('cameraBadge');
+    if (badge) {
+      const focusLabel = hasAutofocus ? 'AF' : 'Fixed';
+      const engineLabel = detector ? 'Fast Auto' : 'Fast ROI';
+      badge.textContent = `${focusLabel} · ${engineLabel}`;
+      badge.hidden = false;
+    }
+    $('scanStatus').textContent = current?.demo
+      ? 'รายการทดลอง กดปุ่มจำลองเพื่อทดสอบเสียง'
+      : hasAutofocus
+        ? 'ยื่น QR บนสลิปเข้ากรอบ · แตะจอเพื่อโฟกัส'
+        : 'กล้องนี้โฟกัสคงที่ · ถือสลิปห่าง ~25 ซม. หรือกดซูม/สลับกล้องหลัง';
+
     $('video').srcObject = s;
     await $('video').play();
     $('cameraPlaceholder').hidden = true;
+    setScanFeedback('idle', defaultSearchHint());
+
     let tick = 0;
     let lastScan = 0;
     function loop(ts) {
@@ -486,15 +592,32 @@ async function startCamera() {
             if (detector) {
               const found = await detector.detect(v);
               code = found?.[0]?.rawValue || null;
+              // If full video missed a small/zoomed slip QR, try sharp center ROI crop
+              if (!code && tick % 2 === 0) {
+                drawCropToCanvas(v, false);
+                const roiFound = await detector.detect(canvas);
+                code = roiFound?.[0]?.rawValue || null;
+              }
             } else {
-              const fullFrame = tick % 4 === 0;
+              const fullFrame = tick % 3 === 0;
               const attemptInvert = tick % 5 === 0;
               code = decodeWithJsQR(v, fullFrame, attemptInvert);
             }
-            if (code && !code.startsWith('000201') && code !== lastPayload && gen === generation) {
-              $('viewfinder').classList.add('detected');
-              navigator.vibrate?.(40);
-              verify(code);
+            if (code && gen === generation) {
+              const now = Date.now();
+              const isSameRecent = code === lastPayload && now - lastRejectAt < 2500;
+              if (!isSameRecent) {
+                if (code.startsWith('000201') || code.startsWith('PAYLENS-DEMO:')) {
+                  lastPayload = code;
+                  lastRejectAt = now;
+                  playErrorSound();
+                  navigator.vibrate?.(35);
+                  setScanFeedback('warn', 'อ่านเจอ QR รับเงิน — กรุณายื่น QR บนสลิปโอนเงิน', 2600);
+                  $('scanStatus').textContent = 'ตรวจพบ QR รับเงิน (ไม่ใช่สลิปโอนเงิน)';
+                } else {
+                  verify(code);
+                }
+              }
             }
           } catch {
             // Skip failed frame and retry next tick
@@ -515,23 +638,41 @@ async function startCamera() {
   }
 }
 
-$('viewfinder').addEventListener('click', e => {
+$('viewfinder').addEventListener('click', async e => {
   const rect = e.currentTarget.getBoundingClientRect();
   const relX = (e.clientX - rect.left) / rect.width;
   const relY = (e.clientY - rect.top) / rect.height;
   showFocusRing(e.clientX - rect.left, e.clientY - rect.top);
+  if (!hasAutofocus) {
+    setScanFeedback('idle', 'กล้องนี้โฟกัสคงที่ · ลองถือห่าง ~25 ซม. หรือกดซูม/สลับกล้องหลัง', 2500);
+    return;
+  }
   const mappedX = facingMode === 'user' ? 1 - relX : relX;
-  applyFastFocus(activeTrack, { x: Math.min(1, Math.max(0, mappedX)), y: Math.min(1, Math.max(0, relY)) });
+  const ok = await applyFastFocus(activeTrack, {
+    x: Math.min(1, Math.max(0, mappedX)),
+    y: Math.min(1, Math.max(0, relY))
+  });
+  if (ok) {
+    setScanFeedback('idle', 'กำลังปรับโฟกัส…', 1200);
+  }
+});
+
+$('zoomCamera').addEventListener('click', () => {
+  zoomIndex = (zoomIndex + 1) % ZOOM_STEPS.length;
+  applyZoom(ZOOM_STEPS[zoomIndex]);
 });
 
 $('switchCamera').addEventListener('click', () => {
   facingMode = facingMode === 'user' ? 'environment' : 'user';
+  zoomIndex = 0;
   lastPayload = '';
+  lastRejectAt = 0;
   startCamera();
 });
 
 $('retryCamera').addEventListener('click', () => {
   lastPayload = '';
+  lastRejectAt = 0;
   startCamera();
 });
 
@@ -539,11 +680,22 @@ async function verify(payload) {
   if (!current || current.demo || busy) return;
   busy = true;
   lastPayload = payload;
-  $('scanStatus').textContent = 'กำลังบันทึก QR…';
+  lastRejectAt = Date.now();
+  setScanFeedback('ok', 'อ่าน QR ได้แล้ว กำลังตรวจสอบ…');
+  $('scanStatus').textContent = 'กำลังตรวจสอบสลิป…';
   try {
     const p = await store.scanSlip(current.id, payload);
+    navigator.vibrate?.(40);
     success(p);
   } catch (e) {
+    const isDuplicate = e.message.includes('ใช้กับรายการอื่น');
+    playErrorSound();
+    navigator.vibrate?.(isDuplicate ? [80, 50, 80] : 40);
+    setScanFeedback(
+      isDuplicate ? 'error' : 'warn',
+      isDuplicate ? 'สลิปซ้ำ! QR นี้ถูกใช้กับรายการอื่นแล้ว' : 'อ่าน QR ได้แล้ว แต่ไม่ใช่สลิปโอนเงิน',
+      2800
+    );
     $('scanStatus').textContent = e.message;
     toast(e.message);
   } finally {
