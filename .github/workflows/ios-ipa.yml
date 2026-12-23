@@ -1,0 +1,37 @@
+name: PayLens iOS IPA
+on:
+  push:
+    branches: [ios-native]
+    paths: ['ios/**', '.github/workflows/ios-ipa.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate Xcode project
+        run: |
+          xcodebuild -version
+          brew install xcodegen
+          cd ios
+          xcodegen generate
+      - name: Build native iOS app
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodebuild -project PayLens.xcodeproj -scheme PayLens -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/paylens-build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee "$RUNNER_TEMP/paylens-build.log"
+      - name: Package IPA for local signing
+        run: |
+          mkdir -p "$RUNNER_TEMP/pkg/Payload" dist
+          cp -R "$RUNNER_TEMP/paylens-build/Build/Products/Release-iphoneos/PayLens.app" "$RUNNER_TEMP/pkg/Payload/"
+          (cd "$RUNNER_TEMP/pkg" && zip -qry "$GITHUB_WORKSPACE/dist/PayLens-iOS-1.0.0-unsigned.ipa" Payload)
+          unzip -t dist/PayLens-iOS-1.0.0-unsigned.ipa
+          plutil -p "$RUNNER_TEMP/pkg/Payload/PayLens.app/Info.plist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PayLens-iOS-1.0.0
+          path: dist/*.ipa
+          if-no-files-found: error
