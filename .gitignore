@@ -5,3 +5,9 @@ data/
 *.sqlite*
 .DS_Store
 Thumbs.db
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+*.apk
+
