@@ -1,6 +1,7 @@
 import { makeQR } from './qr.js';
 import { createStore } from './store.js';
 import { amountToThaiTokens } from './thai-speech.js';
+import { prepareZXingModule, readBarcodes } from './vendor/zxing-reader.js';
 
 const paths = {
   lens: '<path d="M4 8V5a1 1 0 0 1 1-1h3m8 0h3a1 1 0 0 1 1 1v3m0 8v3a1 1 0 0 1-1 1h-3m-8 0H5a1 1 0 0 1-1-1v-3"/><circle cx="12" cy="12" r="4"/>',
@@ -342,17 +343,38 @@ $('create').addEventListener('click', createPayment);
 
 const canvas = document.createElement('canvas');
 const ctx = canvas.getContext('2d', { willReadFrequently: true });
-const ZOOM_STEPS = [1, 1.5, 2];
-let facingMode = 'user';
+const ZOOM_STEPS = [1, 1.5, 2, 3];
+const ZXING_OPTS = {
+  formats: ['QRCode'],
+  tryHarder: true,
+  tryRotate: true,
+  tryInvert: true,
+  tryDownscale: true,
+  maxNumberOfSymbols: 1
+};
+let facingMode = localStorage.getItem('paylens-camera') || 'user';
 let zoomIndex = 0;
 let activeTrack = null;
 let hasAutofocus = false;
 let hasHardwareZoom = false;
+let zxingReady = null;
 let barcodeDetector = null;
 let detectorChecked = false;
 let decoding = false;
 let lastRejectAt = 0;
 let feedbackTimer;
+
+function initZXing() {
+  if (zxingReady !== null) return zxingReady;
+  zxingReady = prepareZXingModule({
+    overrides: {
+      locateFile: path => new URL('./vendor/' + path, import.meta.url).href
+    }
+  })
+    .then(() => true)
+    .catch(() => false);
+  return zxingReady;
+}
 
 function playErrorSound() {
   const audio = unlockAudio();
@@ -382,8 +404,8 @@ function playErrorSound() {
 function defaultSearchHint() {
   if (current?.demo) return 'โหมดทดลอง · กดปุ่มจำลองด้านล่าง';
   return hasAutofocus
-    ? 'กำลังหา QR บนสลิป… (แตะจอเพื่อโฟกัส)'
-    : 'กำลังหา QR… ถือห่าง ~25 ซม. (กล้องโฟกัสคงที่)';
+    ? 'จ่อ QR เล็กบนสลิปเข้ากรอบ · แตะจอเพื่อโฟกัส'
+    : 'จ่อ QR เล็กห่าง ~20 ซม. · กดซูม 2x–3x หรือสลับกล้องหลัง';
 }
 
 function setScanFeedback(type, message, autoResetMs = 0) {
@@ -503,18 +525,26 @@ function drawCropToCanvas(v, fullFrame) {
   const swZoom = hasHardwareZoom ? 1 : ZOOM_STEPS[zoomIndex];
   let sx = 0, sy = 0, sw = vw, sh = vh;
   if (!fullFrame || swZoom > 1) {
-    const cropFactor = fullFrame ? (1 / swZoom) : (0.72 / swZoom);
+    const cropFactor = fullFrame ? (1 / swZoom) : (0.68 / swZoom);
     const side = Math.min(vw, vh) * Math.min(1, cropFactor);
     sw = fullFrame ? vw / swZoom : side;
     sh = fullFrame ? vh / swZoom : side;
     sx = (vw - sw) / 2;
     sy = (vh - sh) / 2;
   }
-  const maxDim = fullFrame ? 960 : 840;
+  // Preserve 1:1 sensor pixels on center ROI for tiny slip Mini-QRs
+  const maxDim = fullFrame ? 1280 : 1080;
   const scale = Math.min(1, maxDim / Math.max(sw, sh));
   canvas.width = Math.max(1, Math.round(sw * scale));
   canvas.height = Math.max(1, Math.round(sh * scale));
   ctx.drawImage(v, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+}
+
+async function decodeWithZXing(v, fullFrame) {
+  drawCropToCanvas(v, fullFrame);
+  const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const results = await readBarcodes(imgData, ZXING_OPTS);
+  return results?.[0]?.text || null;
 }
 
 function decodeWithJsQR(v, fullFrame, attemptInvert) {
@@ -531,7 +561,7 @@ async function startCamera() {
   $('video').classList.toggle('mirror', facingMode === 'user');
   $('cameraPlaceholder').hidden = false;
   $('cameraPlaceholder').textContent = 'กำลังเปิดกล้อง';
-  const detector = await getBarcodeDetector();
+  const [hasWasm, detector] = await Promise.all([initZXing(), getBarcodeDetector()]);
   try {
     if (!navigator.mediaDevices?.getUserMedia) throw Error('ต้องใช้ HTTPS หรือ localhost');
     const s = await navigator.mediaDevices.getUserMedia({
@@ -561,15 +591,15 @@ async function startCamera() {
     const badge = $('cameraBadge');
     if (badge) {
       const focusLabel = hasAutofocus ? 'AF' : 'Fixed';
-      const engineLabel = detector ? 'Fast Auto' : 'Fast ROI';
+      const engineLabel = hasWasm ? 'WASM C++' : detector ? 'Fast Auto' : 'Fast ROI';
       badge.textContent = `${focusLabel} · ${engineLabel}`;
       badge.hidden = false;
     }
     $('scanStatus').textContent = current?.demo
       ? 'รายการทดลอง กดปุ่มจำลองเพื่อทดสอบเสียง'
       : hasAutofocus
-        ? 'ยื่น QR บนสลิปเข้ากรอบ · แตะจอเพื่อโฟกัส'
-        : 'กล้องนี้โฟกัสคงที่ · ถือสลิปห่าง ~25 ซม. หรือกดซูม/สลับกล้องหลัง';
+        ? 'จ่อเฉพาะ QR เล็กบนสลิปเข้ากรอบ · แตะจอเพื่อโฟกัส'
+        : 'กล้องนี้โฟกัสคงที่ · กดซูม 2x–3x หรือสลับกล้องหลังเพื่อโฟกัส QR เล็ก';
 
     $('video').srcObject = s;
     await $('video').play();
@@ -581,7 +611,7 @@ async function startCamera() {
     function loop(ts) {
       if (!stream || gen !== generation) return;
       const v = $('video');
-      const interval = detector ? 65 : 85;
+      const interval = hasWasm ? 55 : detector ? 65 : 85;
       if (!current?.demo && !busy && !decoding && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && ts - lastScan >= interval) {
         lastScan = ts;
         tick++;
@@ -589,10 +619,13 @@ async function startCamera() {
         (async () => {
           try {
             let code = null;
-            if (detector) {
+            if (hasWasm) {
+              // Alternate 1:1 native-pixel center ROI and full frame for tiny corner Mini-QRs
+              const fullFrame = tick % 2 === 1;
+              code = await decodeWithZXing(v, fullFrame);
+            } else if (detector) {
               const found = await detector.detect(v);
               code = found?.[0]?.rawValue || null;
-              // If full video missed a small/zoomed slip QR, try sharp center ROI crop
               if (!code && tick % 2 === 0) {
                 drawCropToCanvas(v, false);
                 const roiFound = await detector.detect(canvas);
@@ -664,6 +697,7 @@ $('zoomCamera').addEventListener('click', () => {
 
 $('switchCamera').addEventListener('click', () => {
   facingMode = facingMode === 'user' ? 'environment' : 'user';
+  localStorage.setItem('paylens-camera', facingMode);
   zoomIndex = 0;
   lastPayload = '';
   lastRejectAt = 0;
@@ -761,3 +795,4 @@ showAmount();
 fillSettings();
 loadHistory();
 updateVoiceStatus();
+initZXing();
