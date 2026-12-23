@@ -1,0 +1,20 @@
+{
+  "name": "paylens",
+  "version": "1.0.0",
+  "description": "Static client-side Thai PromptPay QR payment terminal with front-camera slip QR scanning (no backend required).",
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "promptpay",
+    "thai-qr",
+    "payment",
+    "static-web-app",
+    "qrcode"
+  ],
+  "license": "ISC"
+}
