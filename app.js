@@ -328,7 +328,7 @@ async function createPayment() {
     $('scanPanel').hidden = false;
     $('successPanel').hidden = true;
     $('paymentModal').hidden = false;
-    $('scanStatus').textContent = p.demo ? 'รายการทดลอง ใช้ปุ่มจำลองเพื่อดูผล' : 'หัน QR บนสลิปให้กล้อง';
+    $('scanStatus').textContent = p.demo ? 'รายการทดลอง กดปุ่มจำลองเพื่อทดสอบเสียง' : 'ยื่น QR บนสลิปให้ตรงกรอบ · แตะจอเพื่อโฟกัส';
     startCamera();
   } catch (e) {
     toast(e.message);
@@ -342,23 +342,122 @@ $('create').addEventListener('click', createPayment);
 
 const canvas = document.createElement('canvas');
 const ctx = canvas.getContext('2d', { willReadFrequently: true });
+let facingMode = 'user';
+let activeTrack = null;
+let barcodeDetector = null;
+let detectorChecked = false;
+let decoding = false;
+
+async function getBarcodeDetector() {
+  if (detectorChecked) return barcodeDetector;
+  detectorChecked = true;
+  if (!('BarcodeDetector' in window)) return null;
+  try {
+    const formats = await window.BarcodeDetector.getSupportedFormats();
+    if (formats.includes('qr_code')) {
+      barcodeDetector = new window.BarcodeDetector({ formats: ['qr_code'] });
+    }
+  } catch {
+    barcodeDetector = null;
+  }
+  return barcodeDetector;
+}
+
+async function applyFastFocus(track, point = null) {
+  if (!track || typeof track.getCapabilities !== 'function') return;
+  try {
+    const caps = track.getCapabilities();
+    const advanced = {};
+    if (Array.isArray(caps.focusMode)) {
+      if (point && caps.focusMode.includes('single-shot')) {
+        advanced.focusMode = 'single-shot';
+      } else if (caps.focusMode.includes('continuous')) {
+        advanced.focusMode = 'continuous';
+      } else if (caps.focusMode.includes('auto')) {
+        advanced.focusMode = 'auto';
+      }
+    }
+    if (point && caps.pointsOfInterest) {
+      advanced.pointsOfInterest = [point];
+    }
+    if (Object.keys(advanced).length) {
+      await track.applyConstraints({ advanced: [advanced] });
+    }
+    if (point && Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
+      setTimeout(() => {
+        track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+      }, 650);
+    }
+  } catch {
+    // Ignore unsupported camera constraints
+  }
+}
+
+function showFocusRing(x, y) {
+  const ring = $('focusRing');
+  if (!ring) return;
+  ring.style.left = `${x}px`;
+  ring.style.top = `${y}px`;
+  ring.hidden = false;
+  ring.style.animation = 'none';
+  // Force reflow to restart animation cleanly
+  void ring.offsetWidth;
+  ring.style.animation = '';
+}
 
 function stopCamera() {
   cancelAnimationFrame(raf);
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null;
+  activeTrack = null;
+  decoding = false;
   $('video').srcObject = null;
+  $('viewfinder').classList.remove('detected');
+}
+
+function decodeWithJsQR(v, fullFrame, attemptInvert) {
+  const vw = v.videoWidth;
+  const vh = v.videoHeight;
+  let sx = 0, sy = 0, sw = vw, sh = vh;
+  if (!fullFrame) {
+    // Center ROI matches the visible reticle for 3-4x faster decoding
+    const side = Math.min(vw, vh) * 0.76;
+    sw = side;
+    sh = side;
+    sx = (vw - side) / 2;
+    sy = (vh - side) / 2;
+  }
+  const maxDim = fullFrame ? 720 : 540;
+  const scale = Math.min(1, maxDim / Math.max(sw, sh));
+  canvas.width = Math.max(1, Math.round(sw * scale));
+  canvas.height = Math.max(1, Math.round(sh * scale));
+  ctx.drawImage(v, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+  const d = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  return globalThis.jsQR(d.data, d.width, d.height, {
+    inversionAttempts: attemptInvert ? 'attemptBoth' : 'dontInvert'
+  })?.data || null;
 }
 
 async function startCamera() {
   stopCamera();
   const gen = generation;
+  $('video').classList.toggle('mirror', facingMode === 'user');
   $('cameraPlaceholder').hidden = false;
   $('cameraPlaceholder').textContent = 'กำลังเปิดกล้อง';
+  const detector = await getBarcodeDetector();
+  const badge = $('cameraBadge');
+  if (badge) {
+    badge.textContent = detector ? 'Fast Auto' : 'Fast ROI';
+    badge.hidden = false;
+  }
   try {
     if (!navigator.mediaDevices?.getUserMedia) throw Error('ต้องใช้ HTTPS หรือ localhost');
     const s = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: 'user', width: { ideal: 1280 } },
+      video: {
+        facingMode: { ideal: facingMode },
+        width: { ideal: 1280 },
+        height: { ideal: 720 }
+      },
       audio: false
     });
     if (gen !== generation || $('paymentModal').hidden) {
@@ -366,21 +465,43 @@ async function startCamera() {
       return;
     }
     stream = s;
+    activeTrack = s.getVideoTracks()[0] || null;
+    applyFastFocus(activeTrack);
     $('video').srcObject = s;
     await $('video').play();
     $('cameraPlaceholder').hidden = true;
-    let frame = 0;
-    function loop() {
+    let tick = 0;
+    let lastScan = 0;
+    function loop(ts) {
       if (!stream || gen !== generation) return;
       const v = $('video');
-      if (!current?.demo && !busy && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && ++frame % 8 === 0) {
-        const scale = Math.min(1, 800 / v.videoWidth);
-        canvas.width = Math.round(v.videoWidth * scale);
-        canvas.height = Math.round(v.videoHeight * scale);
-        ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
-        const d = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const q = globalThis.jsQR(d.data, d.width, d.height);
-        if (q && !q.data.startsWith('000201') && q.data !== lastPayload) verify(q.data);
+      const interval = detector ? 65 : 85;
+      if (!current?.demo && !busy && !decoding && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && ts - lastScan >= interval) {
+        lastScan = ts;
+        tick++;
+        decoding = true;
+        (async () => {
+          try {
+            let code = null;
+            if (detector) {
+              const found = await detector.detect(v);
+              code = found?.[0]?.rawValue || null;
+            } else {
+              const fullFrame = tick % 4 === 0;
+              const attemptInvert = tick % 5 === 0;
+              code = decodeWithJsQR(v, fullFrame, attemptInvert);
+            }
+            if (code && !code.startsWith('000201') && code !== lastPayload && gen === generation) {
+              $('viewfinder').classList.add('detected');
+              navigator.vibrate?.(40);
+              verify(code);
+            }
+          } catch {
+            // Skip failed frame and retry next tick
+          } finally {
+            decoding = false;
+          }
+        })();
       }
       raf = requestAnimationFrame(loop);
     }
@@ -393,6 +514,21 @@ async function startCamera() {
     $('scanStatus').textContent = 'กรุณาอนุญาตกล้องผ่าน HTTPS หรือ localhost';
   }
 }
+
+$('viewfinder').addEventListener('click', e => {
+  const rect = e.currentTarget.getBoundingClientRect();
+  const relX = (e.clientX - rect.left) / rect.width;
+  const relY = (e.clientY - rect.top) / rect.height;
+  showFocusRing(e.clientX - rect.left, e.clientY - rect.top);
+  const mappedX = facingMode === 'user' ? 1 - relX : relX;
+  applyFastFocus(activeTrack, { x: Math.min(1, Math.max(0, mappedX)), y: Math.min(1, Math.max(0, relY)) });
+});
+
+$('switchCamera').addEventListener('click', () => {
+  facingMode = facingMode === 'user' ? 'environment' : 'user';
+  lastPayload = '';
+  startCamera();
+});
 
 $('retryCamera').addEventListener('click', () => {
   lastPayload = '';

@@ -71,11 +71,43 @@
   </main>
 </div>
 <div id="paymentModal" class="overlay" hidden role="dialog" aria-modal="true" aria-label="รับชำระเงิน">
- <div class="modal">
-  <div class="modaltop"><div><div class="eyebrow">PAYMENT REQUEST</div><h2>สแกนเพื่อชำระเงิน</h2></div><button id="closeModal" class="close" aria-label="ปิด">×</button></div>
+ <div class="modal paymodal">
+  <div class="modaltop">
+   <div><div class="eyebrow">PAYMENT REQUEST</div><h2>ชำระเงินและยื่นสลิป</h2></div>
+   <button id="closeModal" class="close" aria-label="ปิด">×</button>
+  </div>
   <div id="scanPanel">
-   <div class="paygrid"><div class="qrpanel"><div id="demoBanner" class="demobanner" hidden>QR ทดลอง · ห้ามใช้ชำระเงินจริง</div><img id="payQR" alt="QR สำหรับชำระเงิน"><div id="modalAmount" class="modalamount"></div><small>ให้ลูกค้าตรวจชื่อผู้รับในแอปธนาคาร</small></div>
-   <div class="camerapanel"><div class="camerahead"><span data-icon="camera"></span> กล้องสแกนสลิป</div><div class="viewfinder"><video id="video" autoplay playsinline muted></video><div class="frame"></div><span id="cameraPlaceholder">กำลังเปิดกล้อง</span></div><p id="scanStatus">หัน QR บนสลิปให้กล้อง</p><button id="retryCamera" class="secondary">เปิดกล้องอีกครั้ง</button><button id="simulate" class="secondary" hidden>จำลองการสแกนสลิป</button></div></div>
+   <div class="paysteps" aria-hidden="true">
+    <span class="paystep"><b>1</b> สแกน QR จ่ายเงิน</span>
+    <span class="paystep-arrow">›</span>
+    <span class="paystep active"><b>2</b> ยื่นสลิปเข้ากรอบกล้อง</span>
+   </div>
+   <div class="paygrid">
+    <div class="qrpanel">
+     <div id="demoBanner" class="demobanner" hidden>QR ทดลอง · ห้ามใช้ชำระเงินจริง</div>
+     <div class="qrwrap"><img id="payQR" alt="QR สำหรับชำระเงิน"></div>
+     <div id="modalAmount" class="modalamount"></div>
+     <small>ให้ลูกค้าสแกนและตรวจชื่อผู้รับในแอปธนาคาร</small>
+    </div>
+    <div class="camerapanel">
+     <div class="camerahead"><span data-icon="camera"></span><span>กล้องสแกนสลิป</span><span id="cameraBadge" class="cambadge" hidden></span></div>
+     <div class="viewfinder" id="viewfinder" role="button" tabindex="0" aria-label="แตะเพื่อโฟกัสกล้อง">
+      <video id="video" autoplay playsinline muted class="mirror"></video>
+      <div class="scanframe">
+       <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
+       <div class="scanline"></div>
+      </div>
+      <div id="focusRing" class="focusring" hidden></div>
+      <span id="cameraPlaceholder" class="camplaceholder">กำลังเปิดกล้อง</span>
+     </div>
+     <p id="scanStatus" class="scanstatus">ยื่น QR บนสลิปให้ตรงกรอบ · แตะจอเพื่อโฟกัส</p>
+     <div class="camactions">
+      <button id="switchCamera" class="secondary" type="button">สลับกล้อง</button>
+      <button id="retryCamera" class="secondary" type="button">เปิดกล้องใหม่</button>
+     </div>
+     <button id="simulate" class="primary simbtn" type="button" hidden>จำลองการสแกนสลิป</button>
+    </div>
+   </div>
   </div>
   <div id="successPanel" hidden><div class="successmark" data-icon="check"></div><h2 id="successTitle">ยืนยันการชำระเงินแล้ว</h2><p id="successAmount"></p><button class="primary" id="done">เสร็จสิ้น</button></div>
  </div>
