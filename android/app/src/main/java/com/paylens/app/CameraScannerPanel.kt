@@ -255,7 +255,7 @@ fun CameraScannerPanel(
                     .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
                     .setResolutionStrategy(
                         ResolutionStrategy(
-                            android.util.Size(1280, 960),
+                            android.util.Size(1920, 1440),
                             ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
                         )
                     )
@@ -357,7 +357,17 @@ fun CameraScannerPanel(
                 zoomRatio = 1f
                 cam.cameraControl.setZoomRatio(1f)
 
-                // Kick off immediate continuous center autofocus
+                // Slight negative exposure stops bright phone screens from washing out Mini-QRs
+                val expState = cam.cameraInfo.exposureState
+                if (expState.isExposureCompensationSupported) {
+                    val target = (-2).coerceIn(
+                        expState.exposureCompensationRange.lower,
+                        expState.exposureCompensationRange.upper
+                    )
+                    cam.cameraControl.setExposureCompensationIndex(target)
+                }
+
+                // Kick off immediate continuous center autofocus + autoexposure
                 val centerPoint = previewView.meteringPointFactory.createPoint(0.5f, 0.5f)
                 val autoAction = FocusMeteringAction.Builder(
                     centerPoint,
@@ -422,11 +432,34 @@ fun CameraScannerPanel(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        // Status pill placed ABOVE the camera so it NEVER covers the slip QR!
+        val pillColor = when (feedbackState) {
+            ScanBoxState.VALID -> Color(0xFF15803D)
+            ScanBoxState.WARN -> Color(0xFFB45309)
+            ScanBoxState.ERROR -> Color(0xFFB91C1C)
+            ScanBoxState.IDLE -> Color(0xFFE5F3E9)
+        }
+        val pillTextColor = if (feedbackState == ScanBoxState.IDLE) Color(0xFF124E3F) else Color.White
+        Surface(
+            color = pillColor,
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = feedbackText,
+                color = pillTextColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+            )
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(280.dp)
-                .clip(RoundedCornerShape(18.dp))
+                .height(235.dp)
+                .clip(RoundedCornerShape(16.dp))
                 .background(Color(0xFF10251E))
         ) {
             AndroidView(
@@ -434,36 +467,12 @@ fun CameraScannerPanel(
                 modifier = Modifier.fillMaxSize()
             )
 
-            // Real-time animated QR bounding-box overlay
+            // Real-time animated QR bounding-box overlay (100% unobstructed!)
             RealtimeQrOverlay(
                 trackedBox = trackedBox,
                 focusTap = focusTap,
                 modifier = Modifier.fillMaxSize()
             )
-
-            // Live status pill at bottom of camera
-            val pillColor = when (feedbackState) {
-                ScanBoxState.VALID -> Color(0xE615803D)
-                ScanBoxState.WARN -> Color(0xEBB45309)
-                ScanBoxState.ERROR -> Color(0xEBB91C1C)
-                ScanBoxState.IDLE -> Color(0xCC0D211A)
-            }
-            Surface(
-                color = pillColor,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(10.dp)
-            ) {
-                Text(
-                    text = feedbackText,
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                )
-            }
         }
 
         // Camera Controls: Zoom presets + Flash + Switch Camera

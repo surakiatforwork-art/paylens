@@ -417,7 +417,7 @@ private fun PayLensApp(store: PaymentStore) {
             ) {
                 Column(
                     modifier = Modifier
-                        .padding(16.dp)
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
                         .verticalScroll(rememberScrollState())
                 ) {
                     Row(
@@ -485,11 +485,11 @@ private fun PayLensApp(store: PaymentStore) {
                                 activeQrBitmap?.let { bmp ->
                                     Box(
                                         modifier = Modifier
-                                            .size(210.dp)
-                                            .clip(RoundedCornerShape(14.dp))
+                                            .size(165.dp)
+                                            .clip(RoundedCornerShape(12.dp))
                                             .background(Color.White)
-                                            .border(1.dp, PayLine, RoundedCornerShape(14.dp))
-                                            .padding(8.dp)
+                                            .border(1.dp, PayLine, RoundedCornerShape(12.dp))
+                                            .padding(6.dp)
                                     ) {
                                         Image(
                                             bitmap = bmp.asImageBitmap(),
@@ -498,16 +498,16 @@ private fun PayLensApp(store: PaymentStore) {
                                         )
                                     }
                                 }
-                                Spacer(Modifier.height(8.dp))
+                                Spacer(Modifier.height(6.dp))
                                 Text(
                                     text = "${formatBaht(payment.amount)} บาท",
-                                    fontSize = 28.sp,
+                                    fontSize = 24.sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     color = PayGreenDark
                                 )
                                 Text(
                                     text = "ให้ลูกค้าสแกนและตรวจชื่อผู้รับก่อนโอน",
-                                    fontSize = 12.sp,
+                                    fontSize = 11.sp,
                                     color = PayMuted,
                                     textAlign = TextAlign.Center
                                 )
